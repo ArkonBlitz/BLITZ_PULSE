@@ -1,2 +1,317 @@
-# BLITZ_PULSE
-DJしながら映像を連携できるアプリ
+# BLITZ PULSE
+
+rekordbox + DDJ-FLX4 + OBS + VRChat 向けの、無料・ローカル完結の自動VJツールです。
+
+rekordboxで再生中の曲を自動検出し、登録済み・キャッシュ済みのアニメOP/ED・ゲームOP・MV等を自動再生して
+OBS Browser Source経由でVRChatスクリーンへ映像を送ります。**DJ音源（rekordbox）とVJ映像は完全に独立して再生されるため、
+Hot CueやBeat Jumpで音源側の再生位置をジャンプしても映像側はジャンプしません。**
+
+設計の背景・技術選定の理由は [ARCHITECTURE.md](./ARCHITECTURE.md) を参照してください。
+
+> ✅ **YouTube関連は公式APIのみを使用します。** 検索は **YouTube Data API v3**、再生は **YouTube IFrame Player API**
+> のみを使用し、動画のダウンロード・ストリームURL抽出・検索結果スクレイピング等は一切行いません。
+> 詳細は下記「YouTube利用規約について」を参照してください。
+
+---
+
+## ライセンス・免責（配布前に必読）
+
+BLITZ PULSE はプロプライエタリ・ソフトウェアです（[LICENSE](./LICENSE)）。
+
+- **私的・非商用の評価利用のみ**許諾されます。作者の許可なく再配布・譲渡・販売はできません。
+- 本ツールは rekordbox・YouTube・各種映像/楽曲コンテンツと連携します。これらの
+  **利用規約（EULA）・API規約・著作権・上映/公衆送信の権利処理は、すべて利用者の責任**です。
+- 特に留意（詳細は [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）:
+  - Rekordbox Bridge は**BLITZ PULSE独自のクリーンルーム実装**です。第三者製ツールの
+    コード・データ形式・オフセットは一切使用しておらず、外部実行ファイルの導入も不要です。
+  - rekordbox のメモリ/DB 読み取りは rekordbox の EULA に抵触する可能性があります。
+    読み取りは **READ ONLY**（`PROCESS_VM_READ` のみ）で、書き込みは一切行いません。
+  - 音声認識フォールバックの **shazamio は非公式 API** です。私的利用に留めてください。
+  - 表示する映像・楽曲の著作権処理は利用者の責任です。
+- 本ソフトウェアは無保証で提供されます。
+
+> ⚠️ 上記のとおり、**一般公開・有償配布には追加の対応が必要**です（検出方式の規約クリーン化、
+> コード署名、EULA整備など）。現状は身内での私的評価利用を想定しています。
+
+---
+
+## できること
+
+- rekordboxの再生履歴DBを定期監視し、現在再生中の Artist / Title を自動検出（音操作不要）
+- 誤検出防止のデバウンス（既定2秒間同じ候補が続いたら確定）
+- 曲が変わったら登録済みマッピング → ローカル動画 → 過去キャッシュの順に映像を選択
+- 未登録曲のYouTube検索は管理画面から手動実行し、候補を確認してマッピング保存（URL直打ちも可能）
+- 選んだ映像を OBS Browser Source (`http://127.0.0.1:8765/output`) にクロスフェード付きで表示
+- DJのHot Cue/Beat Jumpと映像シークは完全に独立（映像はループし続ける）
+- 誤検索時のみ、ブラウザの簡易管理画面 (`http://127.0.0.1:8765/admin`) から候補選び直し・手動マッピング保存が可能
+- Now Playing テキスト (`output/Artist.txt` 等) を書き出し、OBSのText Sourceでも表示可能
+
+## 動作要件
+
+- Windows 10/11 または macOS 12 以降
+- Python 3.11〜3.13（64bit版。Python 3.14は未対応）
+- rekordbox 6/7
+- OBS Studio（Browser Source機能）
+- （候補検索を使う場合）Googleアカウント（YouTube Data API v3のAPIキー発行用、無料）
+- （`detection_method: audio` 使用時、任意）[ffmpeg](https://www.gyan.dev/ffmpeg/builds/) — 無くても動作するが、入れておくと音声認識まわりが安定する
+
+### OSによる違い
+
+映像側（再生・OBS出力・管理画面・YouTube検索・ローカル動画照合）は両OSで同一です。
+違うのは rekordbox からどこまで状態を取れるかだけです。
+
+| | Windows | macOS |
+|---|---|---|
+| ロード時の曲名特定 | `ReadDirectoryChangesW`（カーネルからのpush） | `lsof` で rekordbox の開いているファイルを監視 |
+| どのDeckがMASTERか | ✅ メモリREAD ONLY（rekordbox 7.2.18） | ❌ |
+| 映像が切り替わる契機 | MASTER切り替え | ロード |
+| 管理者権限 | 必要 | 不要 |
+| 起動スクリプト | `setup.bat` / `start.bat` | `setup.command` / `start.command` |
+
+macOSではメモリを読むDeck連動は未実装・未検証で、ロード検知のみで動作します。
+`task_for_pid`の許可は対象側の保護・entitlementにも依存し、こちらのアプリに署名するだけで
+保護されたrekordboxを読めるわけではありません。検証済みレイアウト（`bridge/layouts/*.json`）
+はWindows版固有で、Macには適用できません。画面取得など別方式は未検証です。
+詳しくは[Mac版の再確認](MAC_MASTER_REVIEW.md)を参照してください。
+
+### Macをアプリとして起動する（ビルド手順追加・実機未検証）
+
+Mac上で一度 `bash build_mac.command` を実行すると、Pythonを同梱した
+`BLITZ PULSE.app`を作成する構成を用意しています。M3ではApple Silicon向けに作成します。
+完成品を受け取る人はPythonの準備なしでダブルクリック起動できます。
+作成担当者の準備、初回のmacOSの許可、実機確認は[Macアプリ版の説明](Readme_Mac_App.txt)を参照してください。
+以下は従来のソース版の起動手順です。
+
+### MASTER画面テスト（2026-09-03追加、実機未検証）
+
+管理画面メニューの「MASTER画面テスト（試作）」から、MacのChromeでrekordboxの
+ウィンドウを共有し、MASTERボタンの点灯を比較できます。2デッキの範囲と両方の状態を
+登録して確認します。判定表示のみで、映像切り替えにはまだ接続していません。
+[実機確認の手順](Readme_Master_Screen.txt)に従ってください。画像はページ内だけで処理します。
+
+---
+
+## セットアップ（初回のみ）
+
+### 1. Python
+
+[python.org](https://www.python.org/downloads/) からPython 3.11〜3.13の64bit版をインストール
+（"Add python.exe to PATH" を必ずチェック）。Python 3.14は、固定している依存パッケージの
+Windows用バイナリが揃っていないため、BLITZ PULSE 1.0.0では未対応です。
+
+### 2. YouTube Data API v3 のセットアップ（候補検索を使う場合）
+
+BLITZ PULSEはYouTube検索に非公式手段を一切使いません。管理画面の候補検索を使う場合は、**自分のAPIキーが必要**です。URLを直接登録するだけなら省略できます。
+
+1. [Google Cloud Console](https://console.cloud.google.com/) にアクセスし、新規プロジェクトを作成する。
+2. 左メニュー「APIとサービス」→「ライブラリ」から **YouTube Data API v3** を検索して「有効にする」。
+3. 「APIとサービス」→「認証情報」→「認証情報を作成」→「APIキー」でキーを発行する。
+4. 発行したキーの「キーを制限」を開き、**「APIの制限」で YouTube Data API v3 のみを許可**する
+   （他のGoogle APIには使わせない）。可能であれば「アプリケーションの制限」も自宅IP等に絞ると、より安全。
+5. 発行したキーを `.env`（後述）に `YOUTUBE_API_KEY=xxxxxxxx` として設定する。
+6. quotaは「APIとサービス」→「有効なAPIとサービス」→「YouTube Data API v3」→「割り当て」から確認できる
+   （既定は1日10,000 unit。`search.list`=100 unit/回、`videos.list`=約1 unit/回。BLITZ PULSEは段階検索と
+   キャッシュにより1日あたりの呼び出し回数を抑える設計になっている。詳細はARCHITECTURE.md 3.3節）。
+
+### 3. BLITZ PULSE本体のセットアップ
+
+1. 本フォルダで `setup.bat`（macOSは `setup.command`）をダブルクリック。以下を自動で行います。
+   macOSでは初回のみ、ターミナルで `chmod +x *.command && xattr -dr com.apple.quarantine .`
+   を一度実行してからになります（zipが実行権限を保持しないため）。
+   - venv 作成 (`.venv`) と `pip install -r requirements.txt`
+   - `config.yaml` が無ければ `config.example.yaml` からコピー
+   - `.env` が無ければ `.env.example` からコピー（**その後、必ず`.env`を編集してAPIキーを設定してください**）
+   - rekordboxデータベースへの接続確認（復号キーの取得はpyrekordboxが自動で行うため手動操作は不要）
+   - `videos/` `assets/` `output/` `data/` `logs/` フォルダ作成
+2. `.env` を開き、`YOUTUBE_API_KEY=` の後ろに手順2で発行したキーを貼り付けて保存。
+3. `videos/` フォルダに手持ちのアニメOP/ED・MV等のローカル動画を置きたい場合はここに配置
+   （ファイル名は `Artist - Title.mp4` のような形式を推奨。曖昧一致で照合します）。
+4. `assets/fallback.mp4` に、検索失敗時に流すループ用のVJ映像を1本用意してください（同梱していません）。
+5. rekordboxを一度起動し、DJコントローラーで少し曲を再生してから終了してください
+   （`master.db` が生成されていること、History機能が有効であることを確認するため）。
+
+## 起動
+
+`start.bat`（macOSは `start.command`）をダブルクリックするだけです。venv起動 → サーバー起動まで自動で行います。
+
+起動後：
+
+- OBSで「ブラウザ」ソースを追加し、URLに `http://127.0.0.1:8765/output` を指定（1920x1080）。
+  「ソースが非表示の間もアクティブに保つ」を有効にしてください。
+- 管理画面（任意）: ブラウザで `http://127.0.0.1:8765/admin` を開く。
+- 初回のみ、管理画面の **[▶ Enable BLITZ PULSE]** ボタンを一度押してください（ブラウザの自動再生ポリシー対策。
+  ミュート状態なので通常は不要ですが、環境によって必要になる場合があります）。
+- あとはrekordboxで普段通りDJするだけです。曲が変わると自動で映像も切り替わります。
+
+## OBSシーン構成の例
+
+```
+Scene: VRC_DJ
+├ VJ_AUTO          ← Browser Source (http://127.0.0.1:8765/output), 画面全体
+├ Logo
+├ Overlay
+├ Now Playing       ← Text Source (output/ArtistTitle.txt を読み込み)
+└ ...
+```
+
+OBS内蔵ChromiumでYouTube IFrame Player APIの動作が不安定な場合は、代わりにローカルのChrome/Edgeで
+`http://127.0.0.1:8765/output` を開き、OBSの「ウィンドウキャプチャ」で取り込む方法も利用できます
+（この場合もYouTube側は引き続き公式IFrame Playerです）。
+
+## 管理画面（曲と映像のマッピング）
+
+`http://127.0.0.1:8765/admin` で以下ができます。
+
+- 現在の Artist / Title / 映像ソース種別 (Local/YouTube/Fallback) の確認
+- 現在曲・各デッキの待機曲・未帰属の待機曲からYouTube候補検索へ移動
+- 候補を確認して登録、またはYouTube URL / 動画IDを直接登録
+- 登録済みマッピングは即プリロードに反映され、次回以降も同じ動画を使用
+- ローカル動画への切替 / Fallback映像への強制切替 / 映像停止
+- 候補の「除外」でブラックリスト登録
+- YouTube API状態・キャッシュHIT/MISS状況の簡易表示
+
+## 手動マッピング (`mapping.json`)
+
+未登録曲は自動検索せず、管理画面からマッピングします。一度指定した曲は以後YouTube検索を行いません。過去のYouTubeキャッシュは引き続き自動で再利用します。
+
+```json
+{
+  "lia|鳥の詩": { "type": "youtube", "video_id": "XXXXXXXXXXX" },
+  "eufonius|リフレクティア": { "type": "local", "path": "true_tears_op.mp4" }
+}
+```
+
+キーは `normalize(artist) + "|" + normalize(title)` です（詳細は `server/matching/normalize.py`）。
+管理画面から保存すると自動でこの形式で追記されます。YouTube指定は **URLではなくVideo ID** を保存します。
+指定したVideo IDが後日再生不能になった場合は自動検出してログに警告を出し、通常の検索チェーンにフォールバックします。
+
+## ブラックリスト (`blacklist.json`)
+
+管理画面の候補一覧から「除外」を押すと、その動画ID/チャンネルIDが登録され、以後の検索結果から除外されます。
+
+## 設定ファイル (`config.yaml`)
+
+主な項目は [config.example.yaml](./config.example.yaml) を参照してください。特に調整することが多い項目：
+
+| 項目 | 説明 |
+|---|---|
+| `realtime.enabled` | Bridgeリアルタイム連動のON/OFF |
+| `realtime.bridge_url` | BLITZ PULSEが購読するBridgeイベントURL（既定 `ws://127.0.0.1:8766/events`） |
+| `bridge.provider` | Deck検出方式（`direct_memory` / `mock`） |
+| `bridge.expected_rekordbox_version` | 対象rekordboxバージョン（既定 `7.2.18`） |
+| `bridge.history_fallback_enabled` | ファイル検知が使えないときHistory DBで代替するか（既定ON）。ファイル検知が接続している間、Historyはポーリングを止める（曲名とデッキの両方が確定するファイル検知に対し、Historyはデッキを推測するしかないため） |
+| `video.crossfade_ms` | クロスフェード時間（リアルタイム連動では150〜500ms推奨、既定250） |
+| `video.scaling_mode` | `fit`(黒帯) / `fill`(拡大埋め) / `crop` ※ローカル/フォールバック動画のみ |
+| `track_detection.confirmation_seconds` | 曲確定までのデバウンス秒数 |
+| `youtube.auto_accept_score_threshold` | この値未満のスコアは自動採用せず要確認扱い |
+| `youtube.minimum_search_interval_seconds` | API検索のクールダウン（quota節約） |
+| `youtube.verification_ttl_days` | キャッシュ済みIDをバックグラウンド再検証する周期 |
+| `rekordbox.poll_interval_seconds` | rekordbox DBのポーリング間隔 |
+| `recognition.enabled` | 音声認識を使うか |
+
+APIキーは `config.yaml` には書かず、必ず `.env`（`YOUTUBE_API_KEY`）または Windows環境変数から設定してください。
+
+### リアルタイムDeck連動（Rekordbox Bridge）
+
+Rekordbox Bridge はBLITZ PULSE独自のクリーンルーム実装です。**外部ツールのインストールは不要**で、
+起動スクリプトから自動的に起動します。Deck状態が取得できると以下の動作になります
+（**Windowsのみ**。macOSはロード検知のみで、ロードした時点で映像が切り替わります）。
+
+```text
+次曲をDeckへロード → その場で映像を検索・裏Playerへ事前ロード（表示は変わらない）
+　↓
+DJがMixしてMasterが切り替わる → ほぼ同時（内部遅延 数ms）に映像もクロスフェード
+```
+
+Hot Cue / Beat Jump / Loopを使っても映像はワープしません（曲内の再生位置と映像は非同期）。
+
+起動スクリプトは動画側とは独立したRekordbox Bridgeも起動します。ブラウザで
+`http://127.0.0.1:8766/` を開くと、Deck 1〜4の曲名、PLAYING、TEMPO MASTER、検出遅延、
+最後のJSON eventを動画機能とは無関係に確認できます。
+
+**動作条件：**
+
+- rekordbox のメモリ読み取りには**管理者権限**が必要です。権限がない場合、Bridgeは
+  Deck検出を行わずHistory DB／音声認識へ自動的に移行します。
+- macOSではメモリ読み取り自体を行いません。Bridge診断は `PLATFORM_UNSUPPORTED` を表示し、
+  ロード検知で動作します（異常ではありません）。
+- 読み取りは **READ ONLY** です（`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` のみ）。
+  rekordboxへの書き込み・改変は一切行いません。
+
+> **現在の状態（2026-08-29 / rekordbox 7.2.18）**：独自レイアウトの実機検証が進行中のため、
+> Bridge診断は `OBSERVATION_REQUIRED` を表示し、**History DB／音声認識で動作します**。
+> 検証済みレイアウトが確定するまでDeck連動は有効になりません。これは異常ではなく、
+> 未検証のアドレスを本番で使わないための意図的な動作です。詳細は
+> [REKORDBOX_BRIDGE_REPORT.md](./REKORDBOX_BRIDGE_REPORT.md) を参照してください。
+
+Deck検出が利用できない・途絶えた場合は、BLITZ PULSEは自動的に下記のフォールバック検出へ移行し、
+復帰すると自動でリアルタイム方式へ戻ります。管理画面の接続表示と「Last switch latency」で状態を
+確認できます。
+
+rekordbox無しでBridgeだけを試す場合：
+
+```text
+.venv\Scripts\python.exe -m bridge --mock
+```
+
+その後、`POST /debug/deck/1/load`、`POST /debug/deck/1/play`、
+`POST /debug/master/1` を使えます。Mockも本番と同じEvent Bus・状態機械を通ります。
+
+### 曲検出方式の切り替え（`rekordbox.detection_method`）— LINK切断時のフォールバック
+
+| 値 | 動き | 向いているケース |
+|---|---|---|
+| `auto`（既定） | rekordbox History DBを優先し、失敗時のみ音声認識にフォールバック | 標準的な運用 |
+| `history_db` | History DBのみ | 音声認識を使いたくない場合 |
+| `audio` | 音声認識のみ（rekordbox DBは見ない） | 2デッキ運用で「左右どちらのデッキか」の誤検出に困っている場合。実際に鳴っている音を直接認識するのでデッキを問わない |
+
+`audio` を使う場合は `recognition.enabled: true` にし、`recognition.loopback_device` にキャプチャ対象のデバイス名（部分一致）を設定してください。DJミキサー出力を仮想オーディオケーブル（[VB-Audio Virtual Cable](https://vb-audio.com/Cable/) 等）経由にしている場合は、その録音側デバイス名（例: `"CABLE Output"`）を指定すると確実です。デバイス名の一覧は以下で確認できます。
+
+```
+.venv\Scripts\python.exe -c "import soundcard as sc; [print(m.name) for m in sc.all_microphones(include_loopback=True)]"
+```
+
+> ⚠️ 音声認識には `shazamio`（Shazamの非公式APIラッパー）を使用しています。Shazam/Appleが公開する開発者向け利用規約でカバーされた使い方ではない点に留意してください（詳細はARCHITECTURE.md 1.7節）。規約準拠を厳密に優先したい場合は、`server/detection/audio_recognition.py` を [AudD.io](https://audd.io/) 等の公式音声認識APIに差し替えることを推奨します。
+
+## トラブルシューティング
+
+- **曲が検出されない**：rekordboxを一度でも再生した状態で終了しているか確認。`logs/` の最新ログで
+  `master.db` の読み込みエラーが出ていないか確認してください。`.venv\Scripts\python.exe scripts\dump_rekordbox_history.py`
+  で直接DBを覗けます（復号キーの取得はpyrekordboxが自動で行います）。
+- **YouTube検索が動かない**：`.env` の `YOUTUBE_API_KEY` が正しいか、Google CloudでYouTube Data API v3が
+  有効化されているか確認してください。管理画面の「YouTube API」欄にエラー内容が表示されます。
+  quota超過の場合は翌日リセットされるまで、ローカル動画/既存キャッシュ/fallback.mp4で運用が継続されます。
+- **重い/カクつく**：`videos/` にローカル動画を用意してYouTube検索そのものを減らす、管理画面のブラウザ
+  タブを閉じておく、などが有効です。
+
+---
+
+## YouTube利用規約について（重要）
+
+BLITZ PULSEは以下を**使用しません**：yt-dlp / youtube-dl等によるダウンロード、非公式検索・スクレイピング、
+動画ストリームURLの抽出、埋め込み禁止動画の強制再生、APIキーのクライアント埋め込み、YouTube Player UI/
+ブランド表示を隠す処理。使用するのは **YouTube Data API v3（検索・再生可否検証）** と
+**YouTube IFrame Player API（再生）** のみです。APIキーはBLITZ PULSEのローカルサーバー内でのみ使用され、
+ブラウザ側JavaScriptには渡されません。
+
+## 著作権・上映権について（重要・必ずお読みください）
+
+**本ツールがYouTube API利用規約に準拠していることと、イベント・VRChat・配信等の場で当該コンテンツを
+上映・公衆送信する権利があることは別問題です。** 「YouTube公式APIで取得した動画だから上映して良い」
+とは自動的にはなりません。ローカル動画・YouTube動画いずれについても、以下を利用者ご自身の責任で
+確認してください。
+
+- 著作権者の許諾条件
+- 各イベント主催者側の規定
+- VRChat上でのコンテンツ利用に関する規約
+- 配信先プラットフォームの規約
+
+本ツールはこれらの可否を判定・保証するものではありません。
+
+## 開発フェーズ（実装状況）
+
+- [x] Phase 1: 技術調査（ARCHITECTURE.md参照）
+- [x] Phase 2: MVP（検出→検索→表示→OBS）
+- [x] Phase 3: ローカル動画優先 / SQLiteキャッシュ / クロスフェード / フォールバック / Now Playingテキスト
+- [x] Phase 4: 管理画面（候補選択・再検索・マッピング保存）
+- [x] Phase 5: start.bat / エラー処理 / README（本番安定化は運用しながら継続調整推奨）

@@ -1,0 +1,72 @@
+{
+  "format": "blitzpulse-rekordbox-layout-v1",
+  "rekordbox_version": "7.2.18",
+  "validated": true,
+  "validation_note": "Validated for what it claims and nothing more. The startup rule reproduced three passes in PID 11120 and three more after a rekordbox restart in PID 42040, predicting the master deck from rules alone with no address supplied from outside, and matching the blocks identified independently by the referrer-count swap. The published value was then checked through the provider's own _discover and _poll: playing advanced at rate 0.994, stopped held at 0.000, and moving MASTER changed the block from 0x24C72315B60 to 0x24C723164C0 with no rediscovery. Deck number, track identity and play state are listed in does_not_provide and are not claimed.",
+  "provides": [
+    "master_transport_block",
+    "master_position_seconds"
+  ],
+  "does_not_provide": [
+    "deck_number",
+    "track_identity",
+    "play_state"
+  ],
+  "provides_note": "Deck numbering is unresolved and every route from a deck to a track title or database id was tested and closed (REKORDBOX_BRIDGE_REPORT.md 4.11). Track identity must keep coming from History or audio recognition; this layout only says where the master deck is and how far into the track it has played.",
+  "discovery": {
+    "step_1_enumerate_objects": {
+      "rule": "a slot at A holding the value A - delta is an object's pointer to its own base",
+      "self_pointer_delta": "0xA0",
+      "why": "does not depend on any value the object currently holds, so an object is found whether or not its deck is playing",
+      "observed_heap_wide_slots": 923,
+      "observed_objects_enumerated": 937
+    },
+    "step_2_keep_transports": {
+      "rule": "frames / sample_rate == seconds",
+      "frames_offset": "0x10",
+      "seconds_offset": "0x18",
+      "sample_rates": [44100.0, 48000.0],
+      "relative_tolerance": 0.001,
+      "keep_zero_position": true,
+      "why_zero_is_kept": "the heap-wide form of this rule must discard zeroed pairs because they satisfy it everywhere, which is why a stopped deck was missing from the startup candidate set; on the set already narrowed by step 1 the zero case is affordable, and 36 of 140 candidates were at zero",
+      "observed_candidates": 140
+    },
+    "step_3_pick_the_master": {
+      "rule": "among candidates with at least min_referrers, the one whose referrers occupy the most distinct allocation granules is the MASTER deck",
+      "min_referrers": 10,
+      "granule_shift": 16,
+      "why_not_the_count": "a non-master deck block has 2 referrers and a master one about 23, but the count alone cannot pick it out of a single observation: an unrelated object held a steady 62 referrers across all three passes, and several more held 15-17",
+      "why_the_spread": "the roughly twenty extra referrers of a master deck are the MASTER pointers, which are scattered; a cache or container holding a steady count keeps its referrers clustered",
+      "observed_margin": {
+        "master_granules": 13,
+        "master_referrers": 23,
+        "runner_up_granules": 8,
+        "runner_up_referrers": 61
+      }
+    }
+  },
+  "runtime": {
+    "master_pointer_slots": {
+      "rule": "retain every external referrer found for the master block in step 3 and select their majority target; most re-target with MASTER while a small deck-specific minority may stay fixed",
+      "why": "re-running discovery costs about 40 seconds, so it must not happen per poll. On 2026-08-31 the winning block had 22 external referrers: 19 re-targeted Deck 1 -> Deck 2 -> Deck 1 and three stayed deck-specific. Keeping only the lowest eight addresses selected an all-static subset in that process; keeping the complete retained result lets the runtime majority follow MASTER immediately",
+      "quorum": 3,
+      "rediscover_when": [
+        "the polled slots disagree with each other",
+        "a polled slot holds an address that is not a known transport candidate",
+        "a slot becomes unreadable",
+        "the rekordbox process id changes"
+      ]
+    },
+    "position": {
+      "frames_offset": "0x10",
+      "seconds_offset": "0x18",
+      "frames_secondary_offset": "0x84",
+      "sample_rate_default": 44100.0
+    }
+  },
+  "evidence": {
+    "master_pointer_confirmed_in": "PID 19404, 19 slots selecting deck1_block under MASTER 1 and deck2_block under MASTER 2, reproduced in a second session with a different phase sequence; positive control passed both times",
+    "startup_rule_confirmed_in": "PID 11120, three passes with no address supplied from outside, prediction tracked MASTER and matched the blocks identified independently by the referrer-count swap (23/2/22 against 2/23/2)",
+    "report_section": "REKORDBOX_BRIDGE_REPORT.md 4.10 and 4.12"
+  }
+}

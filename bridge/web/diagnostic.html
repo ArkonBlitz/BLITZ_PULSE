@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Rekordbox Bridge Diagnostic</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d12; --card:#151923; --line:#283044; --muted:#95a0b5; --ok:#46d39a; --warn:#f4bf58; --bad:#ef6a75; --blue:#6aa9ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:#f5f7fb; font-family:system-ui,"Yu Gothic UI",sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { margin:0 0 18px; font-size:24px; }
+  .status, .deck { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  .status { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:14px; margin-bottom:16px; }
+  .label { color:var(--muted); font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
+  .value { margin-top:5px; font-weight:700; overflow-wrap:anywhere; }
+  .CONNECTED { color:var(--ok); } .DEGRADED { color:var(--warn); } .DISCONNECTED { color:var(--bad); }
+  .decks { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px; }
+  .deck.master { border-color:var(--blue); box-shadow:0 0 0 1px var(--blue) inset; }
+  .deck h2 { font-size:13px; color:var(--blue); margin:0 0 13px; }
+  .artist { color:var(--muted); font-size:13px; min-height:20px; }
+  .title { font-size:17px; font-weight:700; min-height:50px; overflow-wrap:anywhere; }
+  .flags { display:flex; gap:7px; flex-wrap:wrap; margin-top:12px; }
+  .flag { border:1px solid var(--line); border-radius:999px; padding:4px 8px; font-size:11px; }
+  .flag.on { border-color:var(--ok); color:var(--ok); }
+  .flag.master { border-color:var(--blue); color:var(--blue); }
+  .last { margin-top:16px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  .compat { margin:0 0 16px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px 16px; }
+  .compat.ready { border-color:var(--ok); } .compat.waiting { border-color:var(--warn); }
+  pre { margin:8px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; color:#c8d1e3; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rekordbox Bridge</h1>
+  <section class="status">
+    <div><div class="label">Rekordbox</div><div id="connection" class="value">DISCONNECTED</div></div>
+    <div><div class="label">Provider</div><div id="provider" class="value">-</div></div>
+    <div><div class="label">Rekordbox version</div><div id="version" class="value">-</div></div>
+    <div><div class="label">Packet age</div><div id="latency" class="value">-</div></div>
+    <div><div class="label">Detection latency</div><div id="detection" class="value">-</div></div>
+    <div><div class="label">Master event latency</div><div id="master-latency" class="value">-</div></div>
+  </section>
+  <section id="compat" class="compat waiting">
+    <div class="label">Direct Memory 7.2.18</div>
+    <div id="compat-message" class="value">確認中...</div>
+  </section>
+  <section id="discovering" class="compat waiting" hidden>
+    <div class="label">初回認識中</div>
+    <div>rekordbox のデッキを探しています…（30秒ほどかかります）</div>
+  </section>
+  <section id="prepared" class="compat waiting" hidden>
+    <div class="label">待機中の映像</div>
+    <div id="prepared-track">-</div>
+    <small style="color:var(--muted)">ロード済みだがデッキが特定できていない曲。MASTERを押したデッキに割り当てられます。</small>
+  </section>
+  <section id="decks" class="decks"></section>
+  <section class="last"><div class="label">Last Event</div><pre id="last-event">-</pre></section>
+</main>
+<script src="/diagnostic.js"></script>
+</body>
+</html>

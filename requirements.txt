@@ -1,0 +1,13 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pyrekordbox>=0.4.4
+PyYAML==6.0.2
+aiosqlite==0.20.0
+rapidfuzz==3.9.7
+shazamio==0.7.0
+soundcard==0.4.3
+numpy==2.1.2
+websockets==13.1
+python-dotenv==1.0.1
+requests==2.32.3
+pydantic==2.9.2

@@ -1,0 +1,153 @@
+# BLITZ PULSE 設定ファイル
+# 初回セットアップ時にこのファイルを config.yaml としてコピーして使ってください。
+# (start.bat / setup.bat は config.yaml が無ければ自動でこのファイルをコピーします)
+#
+# YouTube Data API v3 のAPIキーはこのファイルには書きません。.env (.env.example参照) に
+# YOUTUBE_API_KEY=xxxx として書いてください。詳細は README.md の「YouTube Data API v3 セットアップ」章。
+
+server:
+  host: 127.0.0.1
+  port: 8765            # OBS Browser Source / 管理画面 共通ポート
+  # 起動して各ページが応答してから、管理画面とBridge診断画面を自動で開く。
+  # 無人起動などで開いてほしくない場合は false。
+  open_browser: true
+
+realtime:
+  # BLITZ PULSE本体は独立Rekordbox BridgeのJSONイベントだけを受信する。
+  enabled: true
+  provider: bridge
+  bridge_url: ws://127.0.0.1:8766/events
+
+bridge:
+  # rekordbox情報だけを扱う独立Bridge。BLITZ PULSE/YouTube/OBSには依存しません。
+  # 診断画面: http://127.0.0.1:8766/  JSON events: ws://127.0.0.1:8766/events
+  host: 127.0.0.1
+  port: 8766
+  provider: direct_memory
+  decks: 4
+  metadata_settle_ms: 50
+  play_position_epsilon_seconds: 0.003
+  play_max_forward_step_seconds: 1.5
+  play_start_samples: 2
+  play_stop_seconds: 0.35
+  # History DBはDeck/MASTERを判定できないため、最後のdegraded fallbackとしてのみ使用。
+  history_fallback_enabled: true
+  # MASTERを押した瞬間に、そのデッキがまだ再生前でも映像を切り替えます
+  # （ロード→MASTER→再生の使い方向け）。false にすると再生開始まで待つので、
+  # 前の曲が鳴っている間に次の映像が出ることはありません。
+  switch_on_master_before_play: true
+  # どのブロックがDeck 1かはrekordboxが教えてくれないため、アドレス順（小さい方を
+  # Deck 1）で推定しています。管理画面のDeck 1/2が実機と逆に出る場合はtrueに。
+  # 入れ替わるのは表示ラベルだけで、映像がどのデッキに追従するかは変わりません。
+  swap_decks: false
+  memory_fallback_enabled: false  # 旧設定との互換用。新Providerでは使用しない
+  # クリーンルーム観測・検証対象のrekordboxバージョン。
+  expected_rekordbox_version: "7.2.18"
+
+rekordbox:
+  # ↓realtime LINK切断時のフォールバック検出方式
+  # auto      : rekordbox History DBを優先し、失敗時のみ音声認識にフォールバック
+  # history_db: rekordbox History DBのみ（2デッキ時、拾うデッキが偏ることがある。要admin手動修正）
+  # audio     : 音声認識のみ（デッキの左右を問わず実際に鳴っている曲を検出。recognition.*が必須）
+  detection_method: auto
+  db_path: null             # null の場合は既定のインストール場所を自動探索する
+  poll_interval_seconds: 3
+
+recognition:
+  # 音声認識(shazamio)を使うか。detection_method: audio の場合は実質必須。
+  # ※ shazamioはShazamの非公式(内部)APIを利用するラッパーであり、公式に許可された利用方法では
+  #   ない点に留意（ARCHITECTURE.md 1.7参照）。既定はOFF。
+  enabled: false
+  interval_seconds: 8
+  capture_seconds: 5        # 1回の認識にキャプチャする秒数（短いほど速いが認識率は下がる）
+  # 録音対象デバイス名（部分一致・大文字小文字無視）。null = Windowsの既定の再生デバイスをループバック録音。
+  # DJミキサーの出力を仮想オーディオケーブル(例: VB-Audio Virtual Cable)経由にしている場合は、
+  # そのケーブルの録音側デバイス名（例: "CABLE Output"）を指定すると確実。
+  # 候補一覧は `.venv\Scripts\python.exe -c "import soundcard as sc; [print(m.name) for m in sc.all_microphones(include_loopback=True)]"`
+  loopback_device: null
+
+track_detection:
+  # 検出した曲候補がこの秒数以上「最新の検出結果」であり続けたら Now Playing として確定する
+  # (Deckロード中/Cue操作/瞬間的なMaster切替等によるチラつき・誤爆を防ぐ)
+  confirmation_seconds: 2.0
+
+youtube:
+  enabled: true
+  auto_search_enabled: false             # false: 管理画面で検索した時だけ通信する
+  search_backend: scrape                # scrape: APIキー不要・上限なし（既定）/ api: Data API v3
+  manual_results: 10                    # 管理画面の手動検索で並べる件数
+  api_key_env: YOUTUBE_API_KEY          # .env / 環境変数名（キー自体はここに書かない）
+                                        # search_backend: api のときだけ必要
+  max_results_per_query: 8
+  max_candidates: 5
+  auto_accept_score_threshold: 6
+  minimum_search_interval_seconds: 30   # search.list 連発防止のクールダウン
+  verification_ttl_days: 30             # このTTLを超えたキャッシュ済みIDは裏で再検証する
+  max_search_stages: 3                  # quota節約のため段階検索を打ち切る最大ステージ数
+
+local_video:
+  directory: ./videos
+  extensions: [".mp4", ".mkv", ".mov", ".webm", ".m4v"]
+  fuzzy_match_threshold: 82   # 0-100, rapidfuzzスコア
+
+video:
+  resolution_width: 1920
+  resolution_height: 1080
+  scaling_mode: fit        # fit | fill | crop  (ローカル/フォールバック動画のみ。YouTube側は公式Playerの表示のまま)
+  background: blur          # blur | black       (ローカル/フォールバック動画のみ)
+  # 映像のディゾルブ時間。0〜10000ms。管理画面のスライダーで即時変更・保存できる。
+  # 短くするとカット気味に切り替わり (150〜500ms)、長くすると曲のつなぎに合わせて
+  # 映像もミックスされる (3000〜6000ms)。
+  # ディゾルブはMASTERが移った瞬間から始まる。MASTERは縦フェーダーで自動的に移るので
+  # MASTERボタンを押す必要はない (実測72回: 入りデッキのPLAYからMASTER移行まで中央値3.5秒。
+  # つまりフェーダーを上げた直後、つなぎの入り口で移っている)。
+  crossfade_ms: 250
+  # 入ってくる映像の不透明度カーブ。soft は最初に素早く3割まで上がってから
+  # ゆっくり入れ替わる（うっすら重なってから馴染む）。linear は等速。
+  dissolve_curve: soft      # soft | linear
+  # 前のデッキが鳴っている間、前の映像を残す濃さ。0 で無効。
+  # 音がミックスされている間は映像もミックスされている状態になる。
+  ghost_opacity: 0.15       # 0〜0.6
+  # その重なりの上限秒数。前の曲を鳴らしっぱなしにするスタイルでも
+  # 重なりが残り続けないようにするための保険（実測: MASTERから前デッキ停止まで中央値28秒）。
+  ghost_max_seconds: 45
+  # 全デッキが停止してから、映像をfallbackに戻すまでの猶予秒数。0 で無効。
+  # 曲が終わって止まったときに映像がループし続ける事故を防ぐ。
+  # 短いポーズやキュー操作はこの猶予内なので影響しない。
+  idle_fallback_seconds: 6
+  # YouTubeのタイトル表示等を枠外に追い出すための拡大率（%）。0で無効。
+  # YouTube側のタイトル/ブランディング表示はプレイヤーの設定では消せない
+  # （controls:0はバーだけ、modestbrandingは2023年に廃止、cue中/一時停止中の
+  #  ブランディング表示はYouTubeの規約上必須）。これはその最後の手段で、
+  # 同じ割合だけ映像が切り取られる。12前後でタイトルが枠外に出る。
+  youtube_overscan: 0       # 0〜25
+  switch_mode: immediate    # immediate | next_beat | next_bar (現状immediateのみ実装。将来拡張用)
+  loop_current: true
+
+fallback:
+  video: ./assets/fallback.mp4
+  directory: null           # 設定すると複数フォールバック動画をローテーション再生
+  mode: single               # single | random | sequential
+
+cache:
+  db_path: ./data/cache.db
+
+mapping:
+  path: ./mapping.json
+
+blacklist:
+  path: ./blacklist.json
+
+nowplaying:
+  output_dir: ./output
+  files:
+    artist: Artist.txt
+    title: Title.txt
+    combined: ArtistTitle.txt
+  combined_format: "{artist} - {title}"
+
+logging:
+  dir: ./logs
+  level: INFO
+  max_bytes: 2000000
+  backup_count: 5

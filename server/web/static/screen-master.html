@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'self' data:; media-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>MASTER画面テスト — BLITZ PULSE</title>
+<link rel="stylesheet" href="screen-master.css?v=20260903-1">
+</head>
+<body>
+<main>
+  <header><a href="/admin">BLITZ PULSE</a><span>Mac / 2デッキ用の試作</span></header>
+  <h1>画面からMASTERを確認する</h1>
+  <p class="intro">rekordboxのMASTERボタンの点灯を見本と比較します。このテストは判定表示のみで、映像の切り替えには反映しません。</p>
+  <section aria-labelledby="share-title">
+    <h2 id="share-title">1. rekordboxのウィンドウを選ぶ</h2>
+    <p>MacのChromeで開き、共有先の「ウィンドウ」からrekordboxを選んでください。音声は取得しません。</p>
+    <div class="actions"><button id="share" class="primary">ウィンドウを選択</button><button id="stop" disabled>取得を停止</button><button id="demo">サンプルで操作を試す</button></div>
+    <p id="capture-status" role="status">取得していません。</p>
+    <div id="demo-controls" class="actions" hidden><strong>サンプル表示</strong><button data-demo="1">サンプル: Deck 1</button><button data-demo="2">サンプル: Deck 2</button><button data-demo="0">サンプル: 両方消灯</button><button id="demo-pause">サンプル: 取得を止める</button></div>
+    <div class="preview" id="preview"><canvas id="frame" width="1000" height="420" aria-label="取得したrekordbox画面"></canvas><canvas id="selection" width="1000" height="420" aria-label="選択したデッキのMASTERボタンをドラッグで囲む"></canvas><p id="placeholder">ウィンドウを選ぶと、ここに表示されます。</p></div>
+  </section>
+  <section aria-labelledby="cal-title">
+    <h2 id="cal-title">2. MASTERボタンを囲み、2つの状態を登録する</h2>
+    <p>デッキを選んで、プレビュー内のMASTERボタンだけをドラッグで囲んでください。点灯する部分を含め、波形や曲名は入れないでください。</p>
+    <div class="actions"><button id="region1" disabled>Deck 1の範囲を指定</button><button id="region2" disabled>Deck 2の範囲を指定</button><button id="reset">登録をやり直す</button></div>
+    <p id="region-status">2つのMASTERボタンを指定してください。</p>
+    <div class="actions"><button id="sample1" disabled>Deck 1をMASTERにして登録</button><button id="sample2" disabled>Deck 2をMASTERにして登録</button></div>
+    <p id="cal-status" role="status">実際のrekordboxでMASTERを切り替えてから登録します。各状態を約1秒保ってください。</p>
+  </section>
+  <section class="result" aria-labelledby="result-title">
+    <h2 id="result-title">3. 判定を確認する</h2>
+    <div id="result" role="status" aria-live="polite" data-deck="unknown">不明</div>
+    <p id="result-reason">見本を登録してください。</p>
+    <p>手動・自動のMASTER切り替え、OBSを前面にした状態、rekordboxの最小化で確認してください。配置や表示倍率を変えたら登録し直してください。</p>
+    <div class="actions"><span>画面で見た実際の状態:</span><button data-truth="1">正解はDeck 1</button><button data-truth="2">正解はDeck 2</button><button data-truth="0">正解は不明</button><button id="export">確認記録を保存</button></div>
+    <p id="check-status" role="status">実際の状態と比較した記録を残せます。</p>
+    <details><summary>最近の判定</summary><ol id="history"></ol></details>
+  </section>
+  <footer>画像と見本はこのページのメモリ内だけで処理し、送信・録画・自動保存しません。保存する確認記録にも画像や曲名は含めません。ページを閉じると取得と登録を終了します。取得停止を検知した場合や不一致では「不明」になります。ブラウザが古い画像を再送する場合など、実機での確認はまだ必要です。</footer>
+</main>
+<video id="video" autoplay muted playsinline hidden></video>
+<script type="module" src="screen-master.mjs?v=20260903-1"></script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+BLITZ PULSE — ライセンス / License
+Copyright (c) 2026 blitz (ark-on.com). All rights reserved.
+
+────────────────────────────────────────────────────────────
+■ 日本語（正文）
+────────────────────────────────────────────────────────────
+
+本ソフトウェア「BLITZ PULSE」（以下「本ソフトウェア」）は、作者が全ての権利を
+留保するプロプライエタリ・ソフトウェアです。以下の条件で、作者から直接
+配布を受けた個人（以下「利用者」）に対してのみ、限定的な利用を許諾します。
+
+1. 許諾範囲（私的評価利用）
+   利用者は、本ソフトウェアを自身の私的・非商用の目的に限り、自身の
+   コンピュータ上でインストール・実行できます。
+
+2. 禁止事項
+   利用者は、作者の事前の書面による許可なく、次の行為を行えません。
+   (a) 本ソフトウェア（改変物・一部を含む）の第三者への再配布・譲渡・貸与・公開
+   (b) 販売・再販・有償での提供
+   (c) リバースエンジニアリングを目的としない範囲を超えた改変物の配布
+
+3. 第三者コンポーネント
+   本ソフトウェアは、それぞれ独自のライセンスを持つ第三者のソフトウェア・
+   API・サービスを利用します。詳細と各義務は THIRD_PARTY_NOTICES.md を
+   参照してください。当該コンポーネントには、そのコンポーネント自身の
+   ライセンスが優先して適用されます。
+
+4. 利用者の責任（重要）
+   本ソフトウェアは rekordbox 等の外部ソフトウェア、YouTube 等の外部
+   サービス、および各種映像・楽曲コンテンツと連携します。これらの
+   利用規約（EULA）・API規約・著作権・公衆送信/上映に関する権利処理の
+   遵守は、すべて利用者自身の責任で行うものとします。作者は、利用者に
+   よるこれらの利用に起因する一切の責任を負いません。
+
+5. 無保証・免責
+   本ソフトウェアは「現状有姿」で提供され、明示黙示を問わず一切の保証を
+   伴いません。作者は、本ソフトウェアの使用または使用不能から生じる
+   いかなる損害についても責任を負いません。
+
+6. 本許諾は、作者の判断でいつでも終了できます。終了時、利用者は本
+   ソフトウェアの全ての複製を破棄するものとします。
+
+────────────────────────────────────────────────────────────
+■ English (reference translation)
+────────────────────────────────────────────────────────────
+
+BLITZ PULSE is proprietary software; the author reserves all rights. A limited,
+non-transferable, non-commercial license to install and run BLITZ PULSE on the
+licensee's own computer for private evaluation is granted only to individuals
+who received it directly from the author.
+
+Redistribution, transfer, public release, sale or resale — of the software or
+any modified or partial copy — is prohibited without the author's prior written
+permission.
+
+BLITZ PULSE uses third-party software, APIs and services under their own licenses;
+see THIRD_PARTY_NOTICES.md. Those components are governed by their own terms,
+which prevail for those components.
+
+The licensee is solely responsible for complying with the terms (EULAs), API
+terms, and copyright / public-performance rights of any external software
+(e.g. rekordbox), services (e.g. YouTube) and media content used together with
+BLITZ PULSE.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. THE AUTHOR
+SHALL NOT BE LIABLE FOR ANY DAMAGES ARISING FROM THE USE OF THE SOFTWARE.
+
+In case of any discrepancy, the Japanese text above is the authoritative version.

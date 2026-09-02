@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<title>BLITZ PULSE Output</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; width: 100vw; height: 100vh; overflow: hidden; }
+  #stage { position: relative; width: 100vw; height: 100vh; background: #000; }
+  /* Layers are created dynamically, one per prepared track (see output.js). An iframe reloads
+     if it is reparented in the DOM, so each layer lives in its final position from the moment
+     it is preloaded and is only ever faded in/out via opacity. */
+  /* Transparent (not #000): during a crossfade the incoming layer sits on top, so a black
+     background here would paint over the outgoing video in letterbox areas and dip the mix to
+     black. The black base lives on #stage/body instead, giving a true video-over-video blend. */
+  .layer {
+    position: absolute; inset: 0; opacity: 0; background: transparent;
+    transition: opacity 250ms linear; z-index: 1;
+    /* Nothing may ever reach the player. A YouTube embed draws its control overlay
+       — pause button, progress bar, title — on pointer movement, and there is
+       no player parameter that turns that off; controls:0 removes the bar, not
+       the response to being pointed at. This page is never operated by hand:
+       an OBS browser source with Interact open, a preview window in Chrome, or
+       a stray tap on a touchscreen would otherwise put YouTube's UI on air. */
+    pointer-events: none;
+    user-select: none;
+    /* Force each layer onto its own compositing layer. An <iframe> holding a
+       hardware-decoded video is the case where a parent's opacity is most often
+       ignored — the embed paints straight over what is beneath it and the
+       crossfade reads as a hard cut. Promoting the layer makes the browser
+       composite it as a texture, which is what makes the opacity actually
+       blend. Costs nothing here: there are never more than three layers. */
+    will-change: opacity;
+    transform: translateZ(0);
+    backface-visibility: hidden;
+    isolation: isolate;
+  }
+  .layer.active { opacity: 1; z-index: 2; }
+  .layer .bg {
+    position: absolute; inset: -8%; width: 116%; height: 116%;
+    object-fit: cover; filter: blur(40px) brightness(0.45); z-index: 0;
+  }
+  .layer .fg-wrap { position: relative; z-index: 1; width: 100%; height: 100%; overflow: hidden; }
+  .layer .fg-wrap video { width: 100%; height: 100%; display: block; }
+  /* --overscan blows the embed up around its centre so YouTube's own overlays —
+     the title and uploader across the top, anything along the bottom — sit
+     outside the visible frame. It cannot remove them (no player parameter can;
+     see output.js) but it can put them where the audience is not looking. The
+     cost is that the picture is cropped by the same amount, so it is off by
+     default and the DJ decides. */
+  .layer .fg-wrap iframe {
+    width: 100%; height: 100%; border: 0; display: block;
+    transform: scale(var(--overscan, 1));
+    transform-origin: center center;
+  }
+  .fit-contain .fg-wrap video { object-fit: contain; }
+  .fit-fill .fg-wrap video { object-fit: fill; }
+  .fit-crop .fg-wrap video { object-fit: cover; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script src="/static/output.js?v=20260902-6"></script>
+</body>
+</html>
+
