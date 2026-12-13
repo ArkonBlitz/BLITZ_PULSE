@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import re
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from server.logging_setup import get_logger
+from server.realtime.flx4 import FaderInput
 
 log = get_logger("web.output")
 router = APIRouter()
@@ -36,6 +40,38 @@ def _viewer(agent: str) -> str:
 async def output_page(request: Request):
     log.info("output page requested by %s", _viewer(request.headers.get("user-agent", "")))
     return FileResponse(_STATIC_DIR / "output.html")
+
+
+@router.websocket("/ws/faders")
+async def fader_socket(ws: WebSocket):
+    await ws.accept()
+    ctx = ws.app.state.ctx
+    if not hasattr(ctx, "faders"):
+        ctx.faders = FaderInput()
+    reader = ctx.faders
+    reader.users += 1
+    previous = None
+    last_sent = 0.0
+    try:
+        if ws.query_params.get("output") == "1":
+            idle = ctx.resolver.fallback_source()
+            await ws.send_json({"type": "standby", "source": {
+                "kind": idle.kind, "play_url": idle.play_url, "label": idle.label,
+            }})
+        while True:
+            reader.poll()
+            current = (reader.status, *reader.levels)
+            now = time.monotonic()
+            if current != previous or now - last_sent >= 1:
+                await ws.send_json({"type": "faders", "status": current[0], "levels": current[1:]})
+                previous, last_sent = current, now
+            await asyncio.sleep(1 / 30)
+    except (WebSocketDisconnect, OSError):
+        pass
+    finally:
+        reader.users -= 1
+        if not reader.users:
+            reader.close()
 
 
 @router.websocket("/ws")
@@ -76,6 +112,15 @@ async def websocket_endpoint(ws: WebSocket):
             message = await ws.receive_text()
             if message and message.startswith("video:"):
                 log.info("[%s] %s", viewer, message[6:][:300])
+                nico = re.fullmatch(r"video:nico-error (nico:(?:sm|so|nm)[0-9]{1,12})", message)
+                if nico:
+                    ws.app.state.ctx.youtube_client.report_output_error(nico[1], 0)
+                    await ws.app.state.ctx.deck_manager.nico_failed(nico[1])
+                failure = re.fullmatch(r"video:yt-error ([a-zA-Z0-9_-]{11}) (100|101|150)", message)
+                if failure:
+                    ws.app.state.ctx.youtube_client.report_output_error(
+                        failure[1], int(failure[2])
+                    )
     except WebSocketDisconnect:
         pass
     finally:

@@ -43,6 +43,7 @@ if deck_link_supported():
         survey_regions,
     )
     from bridge.providers.direct_memory import DirectMemoryProvider
+    from bridge.windows_process import running_version
 else:
     REGION_FILTERS: dict = {}
 
@@ -137,6 +138,16 @@ def build_bridge_app(config: AppConfig, *, mock: bool = False) -> FastAPI:
     providers = []
     mock_provider: MockProvider | None = None
     use_mock = mock or settings.provider.casefold() == "mock"
+
+    def current_compatibility():
+        return inspect_compatibility(
+            RESOURCE_ROOT,
+            expected_version=settings.expected_rekordbox_version,
+            require_running=not use_mock,
+            active_version=running_version() if deck_link_supported() and not use_mock else None,
+        )
+
+    compatibility = current_compatibility()
     if use_mock:
         mock_provider = MockProvider(engine, decks=settings.decks)
         providers.append(mock_provider)
@@ -145,19 +156,16 @@ def build_bridge_app(config: AppConfig, *, mock: bool = False) -> FastAPI:
             # The pages show a "finding the decks" banner while this is true and
             # not yet connected. Saying so up front is what keeps that banner
             # from appearing on a machine where deck link is never coming.
-            engine.deck_link_expected = inspect_compatibility(
-                RESOURCE_ROOT,
-                expected_version=settings.expected_rekordbox_version,
-            ).ready
-            providers.append(
-                DirectMemoryProvider(
-                    engine,
-                    rekordbox_version=settings.expected_rekordbox_version,
-                    root=config.resolve_path("."),
-                    layout_root=RESOURCE_ROOT,
-                    swap_decks=settings.swap_decks,
-                )
+            engine.deck_link_expected = compatibility.ready
+            memory = DirectMemoryProvider(
+                engine,
+                rekordbox_version=compatibility.target_version,
+                root=config.resolve_path("."),
+                layout_root=RESOURCE_ROOT,
+                swap_decks=settings.swap_decks,
             )
+            memory.discovery_enabled = compatibility.ready
+            providers.append(memory)
         else:
             log.info(
                 "deck link needs the Windows memory API; on %s the video follows "
@@ -188,14 +196,41 @@ def build_bridge_app(config: AppConfig, *, mock: bool = False) -> FastAPI:
                 )
             )
 
+    async def watch_version():
+        nonlocal compatibility
+        while True:
+            await asyncio.sleep(1)
+            report = await asyncio.to_thread(current_compatibility)
+            if report != compatibility:
+                compatibility = report
+                memory.requested_version = report.target_version
+                memory.discovery_enabled = report.ready
+                engine.deck_link_expected = report.ready
+                # Update the server even when the file watcher stayed connected.
+                snapshot = bridge_snapshot()
+                await bus.publish({
+                    "type": "compatibility_changed",
+                    **{key: snapshot[key] for key in (
+                        "connection_state", "provider", "rekordbox_version", "compatibility",
+                        "deck_link_expected", "deck_link_ready", "deck_link_detected_count",
+                        "deck_link_required_count",
+                    )},
+                })
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         for provider in providers:
             await provider.start()
+        watcher = None
+        if deck_link_supported() and not use_mock:
+            watcher = asyncio.create_task(watch_version())
         log.info("Rekordbox Bridge ready")
         try:
             yield
         finally:
+            if watcher:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             for provider in reversed(providers):
                 await provider.stop()
 
@@ -211,11 +246,9 @@ def build_bridge_app(config: AppConfig, *, mock: bool = False) -> FastAPI:
 
     def bridge_snapshot() -> dict:
         snapshot = engine.snapshot()
-        compatibility = inspect_compatibility(
-            config.resolve_path("."),
-            expected_version=settings.expected_rekordbox_version,
-        )
-        if not snapshot["rekordbox_version"]:
+        if compatibility.state == "WAITING_FOR_REKORDBOX":
+            snapshot["rekordbox_version"] = None
+        elif not snapshot["rekordbox_version"]:
             snapshot["rekordbox_version"] = compatibility.target_version
         snapshot["compatibility"] = compatibility.as_dict()
         return snapshot

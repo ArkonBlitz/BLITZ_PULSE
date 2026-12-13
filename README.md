@@ -1,6 +1,18 @@
 # BLITZ PULSE
 
-rekordbox + DDJ-FLX4 + OBS + VRChat 向けの、無料・ローカル完結の自動VJツールです。
+rekordbox の再生曲に合わせて OBS に映像を出すオープンソースの自動 VJ ツールです。
+ローカル動画を使うほか、YouTube とニコニコ動画から候補を検索できます。
+
+## 2026-12-13 の変更
+
+- Windows で rekordbox 7.3.0 の MASTER 切り替えに対応しました。7.2.18 も引き続き使えます。
+- DDJ-FLX4 の左右の縦フェーダーで2本の映像をミックスできます。両方を下げ切ると待機映像にフェードします。
+- YouTube とニコニコ動画（試験版）の候補を合計最大20件表示します。手動登録前には無音で再生を確認します。
+- 自動検索はサービスごとに初期オフです。管理画面の「マッピング」で有効にすると、未登録曲の曲名とアーティスト名を検索先に送り、一致度が高く埋め込み可能な候補を自動選択します。
+
+管理画面は `http://localhost:8765/admin`、OBS のブラウザソースは通常 `http://localhost:8765/output`、
+縦フェーダー連動時は `http://localhost:8765/output?mix=flx4` です。
+ニコニコ動画2本の同時再生は Chrome と模擬フェーダーで確認しました。OBS と実機の組み合わせは本番前にお試しください。
 
 rekordboxで再生中の曲を自動検出し、登録済み・キャッシュ済みのアニメOP/ED・ゲームOP・MV等を自動再生して
 OBS Browser Source経由でVRChatスクリーンへ映像を送ります。**DJ音源（rekordbox）とVJ映像は完全に独立して再生されるため、
@@ -8,8 +20,8 @@ Hot CueやBeat Jumpで音源側の再生位置をジャンプしても映像側�
 
 設計の背景・技術選定の理由は [ARCHITECTURE.md](./ARCHITECTURE.md) を参照してください。
 
-> ✅ **YouTube関連は公式APIのみを使用します。** 検索は **YouTube Data API v3**、再生は **YouTube IFrame Player API**
-> のみを使用し、動画のダウンロード・ストリームURL抽出・検索結果スクレイピング等は一切行いません。
+> YouTube自動検索はData API v3、埋め込み再生はIFrame Player APIを使います。
+> 手動検索には従来の公開ページを読む設定もあります。
 > 詳細は下記「YouTube利用規約について」を参照してください。
 
 ---
@@ -28,8 +40,14 @@ BLITZ PULSE 本体は [GNU General Public License 第3版](./LICENSE)（`GPL-3.0
 
 ### 外部サービスとコンテンツの利用条件
 
-- 本ツールは rekordbox・YouTube・各種映像/楽曲コンテンツと連携します。これらの
+- 本ツールは rekordbox・YouTube・ニコニコ動画・各種映像/楽曲コンテンツと連携します。これらの
   **利用規約（EULA）・API規約・著作権・上映/公衆送信の権利処理は、すべて利用者の責任**です。
+YouTube自動検索・自動選択は任意です。オンにするとアーティスト名と曲名をYouTubeに送信し、
+APIの利用枠を消費します。候補が自動で出力され、意図しない映像が表示される場合があります。
+選曲の正確性、再生可否、継続的な利用は保証されません。地域・年齢・公開設定・通信状況・
+API上限・OBSの環境により再生できない場合があります。再生確認は上映・配信の許諾を意味しません。
+利用者の責任でYouTubeの利用規約、API規約、著作権、上映・公衆送信の許諾を確認してください。
+
 - 特に留意（詳細は [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）:
   - Rekordbox Bridge は**BLITZ PULSE独自のクリーンルーム実装**です。第三者製ツールの
     コード・データ形式・オフセットは一切使用しておらず、外部実行ファイルの導入も不要です。
@@ -49,10 +67,10 @@ BLITZ PULSE 本体は [GNU General Public License 第3版](./LICENSE)（`GPL-3.0
 - rekordboxの再生履歴DBを定期監視し、現在再生中の Artist / Title を自動検出（音操作不要）
 - 誤検出防止のデバウンス（既定2秒間同じ候補が続いたら確定）
 - 曲が変わったら登録済みマッピング → ローカル動画 → 過去キャッシュの順に映像を選択
-- 未登録曲のYouTube検索は管理画面から手動実行し、候補を確認してマッピング保存（URL直打ちも可能）
-- 選んだ映像を OBS Browser Source (`http://127.0.0.1:8765/output`) にクロスフェード付きで表示
+- 未登録曲のYouTube自動検索と最大20件の候補表示。手動登録時はURL入力・候補選択ともに無音プレビューで再生確認
+- 選んだ映像を OBS Browser Source (`http://localhost:8765/output`) にクロスフェード付きで表示
 - DJのHot Cue/Beat Jumpと映像シークは完全に独立（映像はループし続ける）
-- 誤検索時のみ、ブラウザの簡易管理画面 (`http://127.0.0.1:8765/admin`) から候補選び直し・手動マッピング保存が可能
+- 誤検索時のみ、ブラウザの簡易管理画面 (`http://localhost:8765/admin`) から候補選び直し・手動マッピング保存が可能
 - Now Playing テキスト (`output/Artist.txt` 等) を書き出し、OBSのText Sourceでも表示可能
 
 ## 動作要件
@@ -61,7 +79,7 @@ BLITZ PULSE 本体は [GNU General Public License 第3版](./LICENSE)（`GPL-3.0
 - Python 3.11〜3.13（64bit版。Python 3.14は未対応）
 - rekordbox 6/7
 - OBS Studio（Browser Source機能）
-- （候補検索を使う場合）Googleアカウント（YouTube Data API v3のAPIキー発行用、無料）
+- （YouTube自動検索を使う場合）Googleアカウント（YouTube Data API v3のAPIキー発行用、無料）
 - （`detection_method: audio` 使用時、任意）[ffmpeg](https://www.gyan.dev/ffmpeg/builds/) — 無くても動作するが、入れておくと音声認識まわりが安定する
 
 ### OSによる違い
@@ -72,10 +90,15 @@ BLITZ PULSE 本体は [GNU General Public License 第3版](./LICENSE)（`GPL-3.0
 | | Windows | macOS |
 |---|---|---|
 | ロード時の曲名特定 | `ReadDirectoryChangesW`（カーネルからのpush） | `lsof` で rekordbox の開いているファイルを監視 |
-| どのDeckがMASTERか | ✅ メモリREAD ONLY（rekordbox 7.2.18） | ❌ |
-| 映像が切り替わる契機 | MASTER切り替え | ロード |
+| どのDeckがMASTERか | ✅ メモリREAD ONLY（rekordbox 7.2.18 / 7.3.0） | ❌ |
+| 映像が切り替わる契機 | 通常はMASTER切替時、DDJ-FLX4では縦フェーダー連動も選択可 | ロード |
 | 管理者権限 | 必要 | 不要 |
 | 起動スクリプト | `setup.bat` / `start.bat` | `setup.command` / `start.command` |
+
+WindowsのDDJ-FLX4でロングミックスする場合は、管理画面の「設定とトラブル対応」から
+縦フェーダー用のOBS URLをコピーします。既定は `/output?mix=flx4` です。
+出力を開いた後に左右を一度ずつ動かすと、再生中の映像がフェーダーの高さの比率で混ざります。
+両方を下げ切ると約0.85秒で待機映像に移ります。左右を割り当て直した場合はURLも更新します。
 
 macOSではメモリを読むDeck連動は未実装・未検証で、ロード検知のみで動作します。
 `task_for_pid`の許可は対象側の保護・entitlementにも依存し、こちらのアプリに署名するだけで
@@ -108,9 +131,9 @@ Mac上で一度 `bash build_mac.command` を実行すると、Pythonを同梱し
 （"Add python.exe to PATH" を必ずチェック）。Python 3.14は、固定している依存パッケージの
 Windows用バイナリが揃っていないため、BLITZ PULSE 1.0.0では未対応です。
 
-### 2. YouTube Data API v3 のセットアップ（候補検索を使う場合）
+### 2. YouTube Data API v3 のセットアップ（YouTube自動検索を使う場合）
 
-BLITZ PULSEはYouTube検索に非公式手段を一切使いません。管理画面の候補検索を使う場合は、**自分のAPIキーが必要**です。URLを直接登録するだけなら省略できます。
+自動検索には各自のAPIキーが必要です。URLの手動登録はキーなしでも利用できます。
 
 1. [Google Cloud Console](https://console.cloud.google.com/) にアクセスし、新規プロジェクトを作成する。
 2. 左メニュー「APIとサービス」→「ライブラリ」から **YouTube Data API v3** を検索して「有効にする」。
@@ -119,8 +142,7 @@ BLITZ PULSEはYouTube検索に非公式手段を一切使いません。管理�
    （他のGoogle APIには使わせない）。可能であれば「アプリケーションの制限」も自宅IP等に絞ると、より安全。
 5. 発行したキーを `.env`（後述）に `YOUTUBE_API_KEY=xxxxxxxx` として設定する。
 6. quotaは「APIとサービス」→「有効なAPIとサービス」→「YouTube Data API v3」→「割り当て」から確認できる
-   （既定は1日10,000 unit。`search.list`=100 unit/回、`videos.list`=約1 unit/回。BLITZ PULSEは段階検索と
-   キャッシュにより1日あたりの呼び出し回数を抑える設計になっている。詳細はARCHITECTURE.md 3.3節）。
+   （[既定の検索枠](https://developers.google.com/youtube/v3/determine_quota_cost)はプロジェクトごとに1日100回。実際の上限は管理画面で確認してください）。
 
 ### 3. BLITZ PULSE本体のセットアップ
 
@@ -145,9 +167,9 @@ BLITZ PULSEはYouTube検索に非公式手段を一切使いません。管理�
 
 起動後：
 
-- OBSで「ブラウザ」ソースを追加し、URLに `http://127.0.0.1:8765/output` を指定（1920x1080）。
+- OBSで「ブラウザ」ソースを追加し、URLに `http://localhost:8765/output` を指定（1920x1080）。
   「ソースが非表示の間もアクティブに保つ」を有効にしてください。
-- 管理画面（任意）: ブラウザで `http://127.0.0.1:8765/admin` を開く。
+- 管理画面（任意）: ブラウザで `http://localhost:8765/admin` を開く。
 - 初回のみ、管理画面の **[▶ Enable BLITZ PULSE]** ボタンを一度押してください（ブラウザの自動再生ポリシー対策。
   ミュート状態なので通常は不要ですが、環境によって必要になる場合があります）。
 - あとはrekordboxで普段通りDJするだけです。曲が変わると自動で映像も切り替わります。
@@ -156,7 +178,7 @@ BLITZ PULSEはYouTube検索に非公式手段を一切使いません。管理�
 
 ```
 Scene: VRC_DJ
-├ VJ_AUTO          ← Browser Source (http://127.0.0.1:8765/output), 画面全体
+├ VJ_AUTO          ← Browser Source (http://localhost:8765/output), 画面全体
 ├ Logo
 ├ Overlay
 ├ Now Playing       ← Text Source (output/ArtistTitle.txt を読み込み)
@@ -164,16 +186,16 @@ Scene: VRC_DJ
 ```
 
 OBS内蔵ChromiumでYouTube IFrame Player APIの動作が不安定な場合は、代わりにローカルのChrome/Edgeで
-`http://127.0.0.1:8765/output` を開き、OBSの「ウィンドウキャプチャ」で取り込む方法も利用できます
+`http://localhost:8765/output` を開き、OBSの「ウィンドウキャプチャ」で取り込む方法も利用できます
 （この場合もYouTube側は引き続き公式IFrame Playerです）。
 
 ## 管理画面（曲と映像のマッピング）
 
-`http://127.0.0.1:8765/admin` で以下ができます。
+`http://localhost:8765/admin` で以下ができます。
 
-- 現在の Artist / Title / 映像ソース種別 (Local/YouTube/Fallback) の確認
-- 現在曲・各デッキの待機曲・未帰属の待機曲からYouTube候補検索へ移動
-- 候補を確認して登録、またはYouTube URL / 動画IDを直接登録
+- 現在の Artist / Title / 映像ソース種別 (Local/YouTube/ニコニコ/Fallback) の確認
+- 現在曲・各デッキの待機曲・未帰属の待機曲から動画の候補検索へ移動
+- 候補を確認して登録、またはYouTube・ニコニコ動画のURL / 動画IDを直接登録
 - 登録済みマッピングは即プリロードに反映され、次回以降も同じ動画を使用
 - ローカル動画への切替 / Fallback映像への強制切替 / 映像停止
 - 候補の「除外」でブラックリスト登録
@@ -181,7 +203,12 @@ OBS内蔵ChromiumでYouTube IFrame Player APIの動作が不安定な場合は�
 
 ## 手動マッピング (`mapping.json`)
 
-未登録曲は自動検索せず、管理画面からマッピングします。一度指定した曲は以後YouTube検索を行いません。過去のYouTubeキャッシュは引き続き自動で再利用します。
+管理画面の「マッピング」で「YouTube自動検索・自動選択」を切り替えます。初期設定はオフです。
+オンにすると登録済み映像、ローカル、キャッシュで解決できない曲を検索します。
+検索1回で25件まで取得し、一括確認後に最大20件表示します。曲名・アーティストが一致し、
+スコア基準とAPIの再生条件を満たした候補を自動採用します。該当なしなら待機映像で選択を待ちます。
+自動採用はキャッシュに保存されます。手動登録では管理画面の無音プレビューで再生開始を確認してから保存します。
+Outputでエラー100、101、150が出た動画は、そのサーバーで10分間除外します。
 
 ```json
 {
@@ -207,7 +234,7 @@ OBS内蔵ChromiumでYouTube IFrame Player APIの動作が不安定な場合は�
 | `realtime.enabled` | Bridgeリアルタイム連動のON/OFF |
 | `realtime.bridge_url` | BLITZ PULSEが購読するBridgeイベントURL（既定 `ws://127.0.0.1:8766/events`） |
 | `bridge.provider` | Deck検出方式（`direct_memory` / `mock`） |
-| `bridge.expected_rekordbox_version` | 対象rekordboxバージョン（既定 `7.2.18`） |
+| `bridge.expected_rekordbox_version` | MASTER連動を許可する版（7.3.0利用時も `7.2.18` のままで可） |
 | `bridge.history_fallback_enabled` | ファイル検知が使えないときHistory DBで代替するか（既定ON）。ファイル検知が接続している間、Historyはポーリングを止める（曲名とデッキの両方が確定するファイル検知に対し、Historyはデッキを推測するしかないため） |
 | `video.crossfade_ms` | クロスフェード時間（リアルタイム連動では150〜500ms推奨、既定250） |
 | `video.scaling_mode` | `fit`(黒帯) / `fill`(拡大埋め) / `crop` ※ローカル/フォールバック動画のみ |
@@ -247,10 +274,10 @@ Hot Cue / Beat Jump / Loopを使っても映像はワープしません（曲内
 - 読み取りは **READ ONLY** です（`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` のみ）。
   rekordboxへの書き込み・改変は一切行いません。
 
-> **現在の状態（2026-08-29 / rekordbox 7.2.18）**：独自レイアウトの実機検証が進行中のため、
-> Bridge診断は `OBSERVATION_REQUIRED` を表示し、**History DB／音声認識で動作します**。
-> 検証済みレイアウトが確定するまでDeck連動は有効になりません。これは異常ではなく、
-> 未検証のアドレスを本番で使わないための意図的な動作です。詳細は
+> **Windows版の対応状況（2026-12-13）**
+> 起動中の実行ファイルの版を自動判定します。7.2.18と7.3.0はMASTERと再生位置を検証済みです。
+> 未検証の版では診断に `OBSERVATION_REQUIRED` と表示され、ロード検知で映像が切り替わります。
+> 実機検証の結果は
 > [REKORDBOX_BRIDGE_REPORT.md](./REKORDBOX_BRIDGE_REPORT.md) を参照してください。
 
 Deck検出が利用できない・途絶えた場合は、BLITZ PULSEは自動的に下記のフォールバック検出へ移行し、
@@ -297,15 +324,15 @@ rekordbox無しでBridgeだけを試す場合：
 
 ## YouTube利用規約について（重要）
 
-BLITZ PULSEは以下を**使用しません**：yt-dlp / youtube-dl等によるダウンロード、非公式検索・スクレイピング、
-動画ストリームURLの抽出、埋め込み禁止動画の強制再生、APIキーのクライアント埋め込み、YouTube Player UI/
-ブランド表示を隠す処理。使用するのは **YouTube Data API v3（検索・再生可否検証）** と
-**YouTube IFrame Player API（再生）** のみです。APIキーはBLITZ PULSEのローカルサーバー内でのみ使用され、
-ブラウザ側JavaScriptには渡されません。
+自動検索にはYouTube Data API v3を使用します。キーはサーバー側だけで読み込みます。
+自動検索オフ時の手動検索には、公開検索ページを読む旧設定（`scrape`）があります。
+[YouTube利用規約](https://www.youtube.com/static?template=terms)と
+[開発者ポリシー](https://developers.google.com/youtube/terms/developer-policies)は
+自動アクセスやスクレイピングを制限しています。公式APIを使う場合は `search_backend: api` を指定します。
 
 ## 著作権・上映権について（重要・必ずお読みください）
 
-**本ツールがYouTube API利用規約に準拠していることと、イベント・VRChat・配信等の場で当該コンテンツを
+**動画を技術的に再生できることと、イベント・VRChat・配信等の場で当該コンテンツを
 上映・公衆送信する権利があることは別問題です。** 「YouTube公式APIで取得した動画だから上映して良い」
 とは自動的にはなりません。ローカル動画・YouTube動画いずれについても、以下を利用者ご自身の責任で
 確認してください。
@@ -324,3 +351,22 @@ BLITZ PULSEは以下を**使用しません**：yt-dlp / youtube-dl等による�
 - [x] Phase 3: ローカル動画優先 / SQLiteキャッシュ / クロスフェード / フォールバック / Now Playingテキスト
 - [x] Phase 4: 管理画面（候補選択・再検索・マッピング保存）
 - [x] Phase 5: start.bat / エラー処理 / README（本番安定化は運用しながら継続調整推奨）
+
+
+## ニコニコ動画（試験版）
+
+このPCでは管理画面 http://localhost:8765/admin と縦フェーダー用の
+http://localhost:8765/output?mix=flx4 を使います。旧127.0.0.1の画面も自動で移動します。
+OBSに前の画面が残っている場合はブラウザソースを更新してください。
+
+管理画面の検索先で「両方」「YouTube」「ニコニコ」を選べます。合計最大20件です。
+ニコニコはAPIキー不要です。動画URL、nico.ms の短縮URL、sm番号でも登録できます。
+登録前に無音・コメント非表示で動画の再生時間が進むことを確認します。
+検索で見つかっても外部プレーヤーの制限や通信環境により再生できない場合があります。
+本番前にOBSのOutputでも確認してください。
+
+ニコニコの自動検索は初期OFFです。有効にすると未登録曲のアーティスト名と曲名を
+ニコニコに送信します。上位3件まで埋め込み可否を照会し、一致度の高い候補を自動選択します。
+再生失敗時は、YouTube自動検索が有効で取得済みの高一致候補があればそちらを、
+なければ待機映像を使用します。誤選択や再生失敗の可能性があります。
+利用規約や上映・配信に必要な許諾を確認し、ご自身の責任でご利用ください。

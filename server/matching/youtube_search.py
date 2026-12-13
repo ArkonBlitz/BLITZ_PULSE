@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from html import unescape
+
 from rapidfuzz import fuzz
+
+from server.matching.normalize import normalize
 
 from server.config import AppConfig
 from server.logging_setup import get_logger
@@ -65,7 +69,7 @@ def manual_search(
     query = query.strip()
     if not query:
         return []
-    wanted = limit or config.youtube.manual_results
+    wanted = min(20, limit or config.youtube.manual_results)
     try:
         entries = search(query, wanted + 5)
     except ScrapeUnavailable as exc:
@@ -96,7 +100,7 @@ def manual_search(
 
     playable = check_embeddable([c.video_id for c in candidates])
     for candidate in candidates:
-        candidate.embeddable = playable.get(candidate.video_id, True)
+        candidate.embeddable = playable.get(candidate.video_id)
     return candidates
 
 
@@ -156,8 +160,23 @@ def _official_score(channel_title: str, artist: str) -> float:
     return score
 
 
+def matches_track(artist: str, title: str, candidate: Candidate) -> bool:
+    """Official-looking labels cannot compensate for a different track."""
+    song = normalize(title)
+    name = normalize(artist)
+    text = normalize(candidate.title)
+    channel = normalize(candidate.channel)
+    if not song or not name or candidate.live:
+        return False
+    if song not in text or not (name in text or name in channel):
+        return False
+    return not any(word in text and word not in song for word in
+                   ("cover", "歌ってみた", "カラオケ", "karaoke", "reaction", "remix", "shorts"))
+
+
 def search_candidates(
-    config: AppConfig, artist: str, title: str, blacklist: Blacklist, client: YoutubeApiClient
+    config: AppConfig, artist: str, title: str, blacklist: Blacklist, client: YoutubeApiClient,
+    *, query: str | None = None,
 ) -> list[Candidate]:
     """Blocking call (HTTP) — run via asyncio.to_thread. Staged search.list calls, stopping as
     soon as a candidate crosses the auto-accept threshold, to conserve quota. Ends with a single
@@ -178,9 +197,15 @@ def search_candidates(
     except YoutubeApiError as exc:
         raise SearchUnavailable(str(exc)) from exc
 
-    for stage_num, query in enumerate(_query_stages(artist, title)[:max_stages], start=1):
+    # A manual query keeps the typed words. The live mode uses one search
+    # even with an older portable config that specified three fallback stages.
+    automatic = getattr(config.youtube, "auto_search_enabled", False)
+    wide = automatic or query is not None
+    queries = [query] if query else _query_stages(artist, title)[:1 if automatic else max_stages]
+    ranked: list[Candidate] = []
+    for stage_num, query in enumerate(queries, start=1):
         try:
-            items = client.search(query, config.youtube.max_results_per_query)
+            items = client.search(query, 25 if wide else config.youtube.max_results_per_query)
         except YoutubeApiError as exc:
             log.warning("youtube search stage %d failed: %s", stage_num, exc)
             # "Nothing matched" and "the API would not answer" both ended up as
@@ -200,8 +225,8 @@ def search_candidates(
             if blacklist.is_blocked(video_id, channel_id):
                 continue
 
-            entry_title = snippet.get("title", "")
-            channel_title = snippet.get("channelTitle", "")
+            entry_title = unescape(snippet.get("title", ""))
+            channel_title = unescape(snippet.get("channelTitle", ""))
             content_score = _content_score(f"{entry_title} {channel_title}", title)
             official_score = _official_score(channel_title, artist)
 
@@ -211,20 +236,22 @@ def search_candidates(
                 channel=channel_title,
                 channel_id=channel_id,
                 score=content_score + official_score,
+                live=snippet.get("liveBroadcastContent") in ("live", "upcoming"),
                 official_score=official_score,
                 thumbnail=(snippet.get("thumbnails", {}).get("medium", {}) or {}).get("url"),
             )
 
-        ranked = sorted(seen.values(), key=lambda c: c.score, reverse=True)
-        if ranked and ranked[0].score >= threshold:
+        ranked = sorted(seen.values(), key=lambda c: (matches_track(artist, title, c), c.score), reverse=True)
+        if ranked and matches_track(artist, title, ranked[0]) and ranked[0].score >= threshold:
             log.info(
                 "stage %d yielded score %.1f >= threshold %.1f, stopping search early",
                 stage_num, ranked[0].score, threshold,
             )
             break
 
-    ranked = sorted(seen.values(), key=lambda c: c.score, reverse=True)
-    shortlist = ranked[: max(config.youtube.max_candidates, 5)]
+    limit = 20 if wide else max(1, min(20, config.youtube.max_candidates))
+    # Verify extra hits in the same batch to fill gaps left by blocked videos.
+    shortlist = ranked[:50]
     if not shortlist:
         return []
 
@@ -232,18 +259,22 @@ def search_candidates(
         verification = client.verify([c.video_id for c in shortlist])
     except YoutubeApiError as exc:
         log.warning("videos.list verification failed: %s (keeping unverified shortlist)", exc)
-        verification = {}
+        verification = None
 
     playable: list[Candidate] = []
+    rejected = getattr(client, "output_rejected", None)
     for c in shortlist:
-        status = verification.get(c.video_id)
-        if status is None:
-            playable.append(c)  # verification unavailable — keep, best effort
+        if rejected and rejected(c.video_id):
             continue
-        c.embeddable = is_playable(status)
+        if verification is None:
+            # Allow a manual preview but never auto-accept an unchecked result.
+            playable.append(c)
+            continue
+        status = verification.get(c.video_id)
+        c.embeddable = status is not None and is_playable(status)
         if c.embeddable:
             playable.append(c)
         else:
             log.info("dropping non-playable candidate %s (%s)", c.video_id, status)
 
-    return playable or shortlist
+    return playable[:limit]

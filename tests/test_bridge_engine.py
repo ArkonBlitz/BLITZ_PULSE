@@ -52,6 +52,49 @@ class EventEngineTests(unittest.IsolatedAsyncioTestCase):
         await self._load(1, "ClariS", "コネクト", "BIRTHDAY")
         self.assertFalse(any(e["type"] == "deck_track_loaded" for e in self._events()))
 
+    async def test_withdrawn_startup_identity_does_not_block_real_deck_load(self):
+        await self.engine.set_provider_connected("file_access", True, degraded=True)
+        await self.engine.set_provider_connected("direct_memory", True, degraded=True)
+        await self._load(1, "Hana", "Sakura")
+        await self._start_playing(1, 1173.0)
+        await self.engine.observe_tempo_master(1)
+        self._events()
+        await self.engine.invalidate_deck(1)
+        self.assertIsNone(self.engine.decks[1].track)
+        self.assertIsNone(self.engine.decks[1].position)
+        self.assertNotIn(1, self.engine._deck_link_seen)
+        self.assertNotIn(1, self.engine._deck_reset_at)
+        self.assertIsNone(self.engine.tempo_master_deck)
+        self.assertTrue(any(e["type"] == "deck_track_cleared" for e in self._events()))
+        # Now the confirmed transport starts. The old 1173-second counter
+        # cannot steal or suppress the same song's fresh file-open evidence.
+        await self._start_playing(1, 0.0)
+        await self.engine.observe_history_track("Hana", "Sakura", source="load")
+        await self.engine.flush_settles()
+        await self._start_playing(1, 0.06)
+        await self.engine.observe_tempo_master(1)
+        self.assertEqual(self.engine.decks[1].track.title, "Sakura")
+        self.assertTrue(any(e["type"] == "master_track_changed" for e in self._events()))
+
+    async def test_withdrawal_cancels_pending_metadata_and_preserves_other_deck(self):
+        await self._load(2, "Artist", "Outgoing")
+        await self.engine.observe_tempo_master(2)
+        await self.engine.observe_deck_metadata(1, "title", "Stale")
+        await self.engine.invalidate_deck(1)
+        await self.engine.flush_settles()
+        self.assertIsNone(self.engine.decks[1].track)
+        self.assertEqual(self.engine.decks[2].track.title, "Outgoing")
+        self.assertEqual(self.engine.tempo_master_deck, 2)
+
+    async def test_calibration_does_not_guess_between_two_track_identities(self):
+        await self._load(1, "Hana", "Sakura")
+        await self._load(2, "Ayana", "Last regrets")
+        await self.engine.observe_tempo_master(3)
+        self.assertFalse(await self.engine.reconcile_calibrated_master_identity(3))
+        self.assertIsNone(self.engine.decks[3].track)
+        self.assertEqual(self.engine.decks[1].track.title, "Sakura")
+        self.assertEqual(self.engine.decks[2].track.title, "Last regrets")
+
     async def test_calibration_moves_misattributed_identity_without_moving_master(self):
         await self._load(2, "ryo", "Ex-Otogibanashi")
         await self.engine.observe_tempo_master(1)

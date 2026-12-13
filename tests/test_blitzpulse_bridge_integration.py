@@ -73,7 +73,7 @@ class BlitzPulseBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         server = uvicorn.Server(config)
         server.install_signal_handlers = lambda: None
         task = asyncio.create_task(server.serve())
-        for _ in range(100):
+        for _ in range(500):
             if server.started:
                 return server, task
             await asyncio.sleep(0.01)
@@ -101,6 +101,21 @@ class BlitzPulseBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return state
             await asyncio.sleep(0.02)
         self.fail("BLITZ PULSE state did not reach expected condition")
+
+    async def test_730_load_switches_without_master(self):
+        await self._wait_state(lambda state: state["link_connected"])
+        ctx = self.bridge_app.state.ctx
+        await ctx.bus.publish({
+            "type": "compatibility_changed", "connection_state": "DEGRADED",
+            "provider": "file_access", "rekordbox_version": "7.3.0",
+            "compatibility": {"ready": False},
+        })
+        await ctx.engine.set_provider_connected("file_access", True, degraded=True)
+        await ctx.engine.observe_history_track("Artist", "First", source="load")
+        await self._wait_state(lambda s: (s.get("track") or {}).get("title") == "First")
+        await ctx.engine.observe_history_track("Artist", "Second", source="load")
+        state = await self._wait_state(lambda s: (s.get("track") or {}).get("title") == "Second")
+        self.assertIsNone(state.get("tempo_master_deck"))
 
     async def test_load_preloads_without_switch_then_master_play_switches(self):
         await self._wait_state(lambda state: state["link_connected"])

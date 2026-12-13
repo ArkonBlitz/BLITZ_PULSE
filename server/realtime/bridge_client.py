@@ -103,7 +103,9 @@ class BridgeClient:
             compatibility = event.get("compatibility") or {}
             self.master_control_expected = bool(compatibility.get("ready"))
             self.last_packet_age_ms = event.get("latency_ms")
-        elif event_type in ("rekordbox_connected", "rekordbox_disconnected", "heartbeat"):
+        elif event_type in ("rekordbox_connected", "rekordbox_disconnected", "heartbeat", "compatibility_changed"):
+            if "compatibility" in event:
+                self.master_control_expected = bool(event["compatibility"].get("ready"))
             state = str(event.get("connection_state") or "DISCONNECTED")
             connected = state != "DISCONNECTED"
             provider = event.get("provider")

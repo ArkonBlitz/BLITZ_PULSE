@@ -7,10 +7,13 @@
   point and separately audits the analyzed module list and staged files.
 #>
 
+param([ValidatePattern('^[A-Za-z0-9_-]*$')][string]$Suffix = "")
+
 $ErrorActionPreference = "Stop"
 $Root = (Split-Path -Parent $PSScriptRoot)
 $Stamp = Get-Date -Format "yyyyMMdd"
-$Name = "BLITZ_PULSE_Win1.0.0_Portable_rekordbox7.2.18_$Stamp"
+$Name = "BLITZ_PULSE_Win1.0.0_Portable_rekordbox7.2.18_7.3.0-MASTER_$Stamp"
+if ($Suffix) { $Name += "_$Suffix" }
 $Dist = Join-Path $Root "dist"
 $Stage = Join-Path $Dist $Name
 $BuildRoot = Join-Path $Root "build\portable"
@@ -107,8 +110,13 @@ if ($textHits) {
 $required = @(
     "BLITZ_PULSE.exe",
     "_internal\bridge\layouts\7.2.18.json",
+    "_internal\bridge\layouts\7.3.0.json",
     "_internal\bridge\web\diagnostic.html",
     "_internal\server\web\static\admin.html",
+    "_internal\server\web\static\fader_mix.js",
+    "_internal\server\web\static\youtube_preview.js",
+    "_internal\server\web\static\niconico.js",
+    "_internal\server\web\static\loopback.js",
     "config.example.yaml",
     "Readme_Portable.txt"
 )

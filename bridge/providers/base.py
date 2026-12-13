@@ -4,6 +4,8 @@ from typing import Protocol
 
 
 class ProviderSink(Protocol):
+    async def invalidate_deck(self, deck: int) -> None: ...
+
     async def observe_provider_packet(
         self, provider: str, *, received_timestamp: float | None = None
     ) -> None: ...

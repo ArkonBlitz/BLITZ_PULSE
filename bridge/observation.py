@@ -23,6 +23,7 @@ from bridge.windows_process import (
     USER_ADDRESS_LIMIT,
     MemoryRegion,
     ReadOnlyWindowsProcess,
+    product_version,
 )
 
 PROCESS_NAME = "rekordbox.exe"
@@ -1683,6 +1684,7 @@ COUNT_TARGET_MAX = 8192
 def count_pointer_references(
     targets: list[int],
     *,
+    expected_pid: int | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     start_address: int = 0,
     max_address: int | None = None,
@@ -1713,6 +1715,8 @@ def count_pointer_references(
     started = time.monotonic()
 
     with ReadOnlyWindowsProcess(PROCESS_NAME) as process:
+        if expected_pid is not None and process.pid != expected_pid:
+            raise RuntimeError("rekordbox restarted during discovery")
         window = _ScanWindow(process, start, end, region_filter)
         for _region, base, size in window.regions():
             if window.bytes_scanned >= budget:
@@ -1930,6 +1934,7 @@ SELF_REFERENCE_HIT_MAX = 4096
 
 def find_self_referential_slots(
     *,
+    expected_version: str | None = None,
     deltas: list[int],
     known_bases: dict[str, int] | None = None,
     max_delta: int = 0x1000,
@@ -1994,6 +1999,8 @@ def find_self_referential_slots(
     shift = np.uint64(3)
 
     with ReadOnlyWindowsProcess(PROCESS_NAME) as process:
+        if expected_version is not None and product_version(process.image_path()) != expected_version:
+            raise RuntimeError("rekordbox executable version mismatch")
         window = _ScanWindow(process, start, end, region_filter)
         for region, base, size in window.regions():
             if window.bytes_scanned >= budget:
@@ -2095,6 +2102,7 @@ def find_self_referential_slots(
 def find_pointer_references(
     targets: list[int],
     *,
+    expected_pid: int | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_matches: int = 128,
     start_address: int = 0,
@@ -2129,6 +2137,8 @@ def find_pointer_references(
     started = time.monotonic()
 
     with ReadOnlyWindowsProcess(PROCESS_NAME) as process:
+        if expected_pid is not None and process.pid != expected_pid:
+            raise RuntimeError("rekordbox restarted during discovery")
         window = _ScanWindow(process, start, end, region_filter)
         for region, base, size in window.regions():
             if window.bytes_scanned >= budget:

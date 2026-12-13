@@ -33,7 +33,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Root  = Split-Path -Parent $PSScriptRoot          # E:\AutoVJ
 $Stamp = Get-Date -Format "yyyyMMdd"
-$Name  = "BLITZ_PULSE_${Version}_rekordbox7.2.18_${Stamp}"
+$Name  = "BLITZ_PULSE_${Version}_rekordbox7.2.18_7.3.0-MASTER_${Stamp}"
 $Dist  = Join-Path $Root "dist"
 $Stage = Join-Path $Dist $Name
 

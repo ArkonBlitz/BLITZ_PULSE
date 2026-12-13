@@ -36,6 +36,11 @@ class RecordingSink:
         self.tempo_masters: list[int | None] = []
         self.swaps: list[tuple[int, int]] = []
         self.packets = 0
+        self.invalidated = []
+        self.identity_resets = []
+
+    async def invalidate_deck(self, deck):
+        self.invalidated.append(deck)
 
     async def observe_provider_packet(self, provider, *, received_timestamp=None):
         self.packets += 1
@@ -59,6 +64,8 @@ class RecordingSink:
         reset_identity=False,
     ):
         self.tempo_masters.append(deck)
+        if reset_identity:
+            self.identity_resets.append(deck)
 
     async def set_provider_connected(
         self, provider, connected, *, degraded=False, received_timestamp=None, version=None
@@ -841,9 +848,11 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
             deck_blocks=list(blocks),
         )
 
-    async def _run_retry(self, *, second_block=OTHER):
+    async def _run_retry(self, *, second_block=OTHER, retry_target=None):
         """One startup discovery finding MASTER, one retry finding the other."""
         positions = {MASTER: 12.5, OTHER: 30.0}
+        if retry_target is not None:
+            positions[retry_target] = 75.0
 
         class TwoDeckProcess(FakeProcess):
             def read(self, address, size):
@@ -858,10 +867,14 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
 
         process = TwoDeckProcess(MASTER, 12.5)
         results = [self._discovered([MASTER]), self._discovered([second_block])]
+        if retry_target is not None:
+            results[1].candidates |= {retry_target}
         calls = {"n": 0}
 
         def discover(_self):
             calls["n"] += 1
+            if calls["n"] == 2 and retry_target is not None:
+                process.master = retry_target
             return results.pop(0) if results else self._discovered([second_block])
 
         with tempfile.TemporaryDirectory() as root:
@@ -891,6 +904,15 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider._state.deck_of(MASTER), 1)
         self.assertEqual(provider._state.deck_of(OTHER), 2)
 
+    async def test_switch_during_retry_does_not_clear_replacement_identity_twice(self):
+        sink, provider, _ = await self._run_retry(retry_target=DECOY)
+        self.assertEqual(provider._state.deck_of(DECOY), 1)
+        self.assertEqual(provider._state.deck_of(OTHER), 2)
+        self.assertIsNone(provider._state.deck_of(MASTER))
+        self.assertEqual(sink.invalidated, [1])
+        self.assertEqual(sink.identity_resets, [])
+        self.assertNotIn(3, sink.tempo_masters)
+
     async def test_both_decks_then_report_positions(self):
         """What the admin page's "1/2" counts.
 
@@ -899,6 +921,7 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
         """
         sink, provider, _ = await self._run_retry()
         self.assertEqual({deck for deck, _ in sink.deck_positions}, {1, 2})
+        self.assertIn(1, sink.invalidated)
 
     async def test_a_carried_block_stays_a_valid_master_target(self):
         # Otherwise MASTER moving back onto it reads as the pointer leaving the
@@ -1070,6 +1093,71 @@ class KeepBlocksTests(unittest.TestCase):
             seconds_offset=0x18,
             deck_blocks=list(blocks),
         )
+
+    def test_unconfirmed_startup_object_does_not_consume_a_third_deck(self):
+        state = self._state([OTHER])
+        state.keep_blocks({MASTER: 1})
+        state._unconfirmed.add(MASTER)
+        # The new pointer set selects a second real deck, not the carried seed.
+        self.assertEqual(state.adopt(DECOY), 1)
+        self.assertEqual(state.numbers(), {OTHER: 2, DECOY: 1})
+        self.assertIsNone(state.deck_of(MASTER))
+
+    def test_a_real_carried_deck_reclaims_its_reserved_number(self):
+        state = self._state([OTHER])
+        state.keep_blocks({MASTER: 1})
+        state._unconfirmed.add(MASTER)
+        self.assertEqual(state.adopt(MASTER), 1)
+        self.assertFalse(state._unconfirmed)
+        # Genuine additional decks are still supported after both are confirmed.
+        self.assertEqual(state.adopt(DECOY), 3)
+
+    def test_unconfirmed_object_cannot_publish_position(self):
+        state = self._state([MASTER, OTHER])
+        state._unconfirmed.add(MASTER)
+        class Process:
+            def read(self, address, size):
+                return struct.pack("<d", 1173.747)
+        self.assertEqual(
+            DirectMemoryProvider._deck_positions(Process(), state, state.deck_blocks),
+            {OTHER: 1173.747},
+        )
+
+    def test_retry_then_master_edge_replaces_only_unconfirmed_startup_object(self):
+        class Process(FakeProcess):
+            def read(self, address, size):
+                if address in POINTER_SLOTS:
+                    return struct.pack("<Q", self.master)
+                for block in (MASTER, OTHER, DECOY):
+                    if address == block + 0x10:
+                        return struct.pack("<Q", 44100 * 75)
+                    if address == block + 0x18:
+                        return struct.pack("<d", 75.0)
+                raise OSError("unreadable")
+
+        process = Process(OTHER, 75.0)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(
+            direct_memory, "ReadOnlyWindowsProcess", lambda name: process
+        ):
+            provider = DirectMemoryProvider(RecordingSink(), rekordbox_version="7.2.18", root=Path(root))
+            provider._state = self._state([MASTER])
+            provider._state.pid = process.pid
+            found = self._state([OTHER])
+            found.pid = process.pid
+            found.pointer_slots = list(POINTER_SLOTS)
+            found.quorum = 3
+            found.candidates |= {DECOY}
+            self.assertEqual(provider._carry_over_decks(found, {MASTER: 1}), [MASTER])
+            provider._state = found
+            self.assertEqual(provider._poll(), (OTHER, {OTHER: 75.0}))
+            process.master = DECOY
+            for _ in range(direct_memory.NEW_DECK_CONFIRMATIONS - 1):
+                self.assertEqual(provider._poll()[0], OTHER)
+                self.assertIsNone(found.deck_of(DECOY))
+            self.assertEqual(provider._poll(), (DECOY, {OTHER: 75.0, DECOY: 75.0}))
+            self.assertEqual(found.numbers(), {OTHER: 2, DECOY: 1})
+            process.master = OTHER
+            self.assertEqual(provider._poll()[0], OTHER)
 
     def test_the_carried_deck_keeps_its_number_and_the_new_one_is_appended(self):
         state = self._state([OTHER])  # what the retry came back with

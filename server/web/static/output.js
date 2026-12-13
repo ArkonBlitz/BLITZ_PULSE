@@ -12,6 +12,8 @@
   const stage = document.getElementById("stage");
   const prepared = new Map(); // key -> {container, kind, player?, videoEl?, bgEl?, ready, readyPromise}
   let activeKey = null;
+  let faderMix = null;
+  let activationVersion = 0;
   let retiredCount = 0;
   // Keys a switch is currently building or waiting on. Nothing here may be
   // evicted to make room for a preload.
@@ -86,6 +88,7 @@
     const entry = prepared.get(key);
     if (!entry) return;
     try {
+      entry.release?.();
       if (entry.player) { entry.player.stopVideo(); entry.player.destroy(); }
       if (entry.videoEl) { entry.videoEl.pause(); entry.videoEl.removeAttribute("src"); entry.videoEl.load(); }
       if (entry.bgEl && entry.bgEl.pause) { entry.bgEl.pause(); }
@@ -137,7 +140,7 @@
     const pending = [...prepared.keys()].filter(
       (k) => k !== activeKey && !activating.has(k)
     );
-    while (pending.length >= 2) destroyEntry(pending.shift());
+    while (!faderMix && pending.length >= 2) destroyEntry(pending.shift());
 
     const container = document.createElement("div");
     container.className = `layer ${fitClass}`;
@@ -154,9 +157,30 @@
     prepared.set(key, entry);
     console.log(`[blitzpulse] preload start: ${key} (${source.kind})`, Date.now());
 
-    if (source.kind === "youtube") {
+    if (source.kind === "niconico") {
+      let ready, started;
+      entry.readyPromise = new Promise(resolve => { ready = resolve; });
+      entry.started = new Promise(resolve => { started = resolve; });
+      entry.release = () => { ready(); started(); };
+      const error = () => {
+        entry.failed = true;
+        entry.running = false;
+        container.style.visibility = "hidden";
+        entry.release();
+        report("nico-error " + source.video_id);
+        if (faderMix) faderMix({ type: "player-error" });
+      };
+      try {
+        entry.player = createNicoPlayer(fgWrap, source.video_id, {
+          ready() { entry.ready = true; ready(); },
+          playing() { entry.isPlaying = true; started(); },
+          error
+        });
+      } catch { error(); }
+    } else if (source.kind === "youtube") {
       entry.readyPromise = (async () => {
         await ytApiReady;
+        if (faderMix && prepared.get(key) !== entry) return;
         const div = document.createElement("div");
         div.id = `yt_${Math.random().toString(36).slice(2)}`;
         fgWrap.appendChild(div);
@@ -205,7 +229,7 @@
                 // for silent deck preloading and some IFrame API versions lose
                 // the single-item playlist after that call. Restart only the
                 // visible MASTER layer; a hidden deck must remain cued.
-                if (e.data === YT.PlayerState.ENDED && activeKey === key) {
+                if (e.data === YT.PlayerState.ENDED && (activeKey === key || entry.wanted)) {
                   e.target.seekTo(0, true);
                   e.target.playVideo();
                 }
@@ -213,7 +237,14 @@
               // The captions module can (re)load lazily after playback starts — the official
               // onApiChange event fires exactly then, so unload it again at that point.
               onApiChange: (e) => disableCaptions(e.target),
-              onError: () => finish(),
+              onError: (e) => {
+                entry.failed = true;
+                entry.running = false;
+                entry.container.style.visibility = "hidden";
+                report(`yt-error ${source.video_id} ${e.data}`);
+                if (faderMix) faderMix({ type: "player-error" });
+                finish();
+              },
             },
           });
           setTimeout(finish, 6000); // safety: don't wedge the pipeline on a broken embed
@@ -237,7 +268,7 @@
         // ``loop`` is the normal path. The explicit handler covers browser
         // sources/codecs that still emit ended without honouring the property.
         video.addEventListener("ended", () => {
-          if (activeKey !== key) return;
+          if (activeKey !== key && !entry.wanted) return;
           video.currentTime = 0;
           video.play().catch(() => {});
           if (entry.bgEl) {
@@ -262,6 +293,7 @@
   // Local <video> has nothing to hide — it draws no controls of its own — so it
   // is not made to wait.
   function untilPlaying(entry) {
+    if (entry.started) return entry.started;
     if (!entry.player) return Promise.resolve();
     if (entry.isPlaying) return sleep(PLAY_SETTLE_MS);
     return new Promise((resolve) => {
@@ -277,6 +309,7 @@
   }
 
   async function activate(key, source, fadeMs) {
+    const version = ++activationVersion;
     const t0 = performance.now();
     const showing = activeKey ? prepared.get(activeKey) : null;
     // Already showing this exact video. Compared by what is on screen, not by
@@ -324,6 +357,7 @@
     try {
       entry = await prepare(key, source);
       await entry.readyPromise;
+      if (version !== activationVersion) return;
       if (!prepared.has(key)) {
         // Destroyed anyway (a stop, or a source change for this same key).
         // Rebuild rather than returning: leaving the screen on the old video is
@@ -331,6 +365,7 @@
         report(`layer for "${source.label || key}" was dropped while loading; rebuilding`);
         entry = await prepare(key, source);
         await entry.readyPromise;
+        if (version !== activationVersion) return;
         if (!prepared.has(key)) {
           report(`gave up switching to "${source.label || key}"`);
           return;
@@ -339,8 +374,8 @@
       const fade = fadeMs == null ? defaultFadeMs : fadeMs;
       entry.container.style.transitionDuration = `${fade}ms`;
 
-      // Resume the prepared layer. No seek is sent: rekordbox position is used by the Bridge only
-      // to classify PLAYING/CUED and never controls the VJ player's timeline.
+      // Normal MASTER changes resume the prepared layer. Only an explicit
+      // restart message (a PLAY edge at the track beginning) seeks to zero.
       try {
         if (entry.player) { entry.player.mute(); entry.player.playVideo(); }
         if (entry.videoEl) entry.videoEl.play().catch(() => {});
@@ -355,11 +390,16 @@
       // crossfade wants. The key stays in `activating` across this wait, or a
       // preload arriving during it could evict the layer about to be shown.
       await untilPlaying(entry);
+      if (version !== activationVersion) return;
       if (prepared.get(key) !== entry) {
         report(`layer for "${source.label || key}" went away before it could be shown`);
         return;
       }
 
+      if (entry.failed) {
+        destroyEntry(key);
+        return;
+      }
       fadeIn(key, entry, fade, t0, source);
     } finally {
       activating.delete(key);
@@ -382,7 +422,7 @@
       old.container.style.transitionDuration = `${fade}ms`;
       old.container.style.transitionTimingFunction = "linear";
       old.container.classList.remove("active");
-      if (ghostOpacity > 0) {
+      if (ghostOpacity > 0 && key !== "__idle__") {
         // Leave a trace of the outgoing video. Its deck is still playing, so
         // the audience is hearing both songs; the picture says so too. Released
         // when the server reports that deck stopping, or when the cap expires.
@@ -419,6 +459,7 @@
   }
 
   function stopAll() {
+    ++activationVersion;
     clearTimeout(ghostTimer);
     ghostTimer = null;
     ghostKey = null;
@@ -436,13 +477,32 @@
     } catch (e) { /* noop */ }
   }
 
+  async function restartFromBeginning(key, source) {
+    const showing = activeKey ? prepared.get(activeKey) : null;
+    const entry = showing && source && showing.srcId === sourceId(source)
+      ? showing : prepared.get(key);
+    if (!entry) return; // A not-yet-created preload already starts at zero.
+    await entry.readyPromise;
+    if (![...prepared.values()].includes(entry)) return;
+    try {
+      if (entry.player) entry.player.seekTo(0, true);
+      if (entry.videoEl) entry.videoEl.currentTime = 0;
+      if (entry.bgEl) entry.bgEl.currentTime = 0;
+      if (prepared.get(activeKey) === entry) retryPlayback();
+      report(`restarted video from beginning: ${key}`);
+    } catch (e) { report(`could not restart video: ${key}`); }
+  }
+
   function handleMessage(msg) {
+    if (faderMix) return faderMix(msg);
     if (msg.type === "preload" && msg.source) {
       prepare(keyOf(msg), msg.source);
     } else if (msg.type === "switch" && msg.source) {
       activate(keyOf(msg), msg.source, msg.crossfade_ms);
     } else if (msg.type === "play" && msg.source) {
       activate(keyOf(msg), msg.source, msg.crossfade_ms);
+    } else if (msg.type === "restart") {
+      restartFromBeginning(msg.key, msg.source);
     } else if (msg.type === "release") {
       // That deck has stopped: the two songs are no longer both playing, so
       // the trace of the outgoing video goes with it.
@@ -492,6 +552,16 @@
         overscan = 1 + Math.max(0, Math.min(25, cfg.youtube_overscan)) / 100;
       }
     } catch (e) { /* defaults */ }
+
+    if (new URLSearchParams(location.search).get("mix") === "flx4") {
+      const pair = new URLSearchParams(location.search).get("decks") || "1,2";
+      const slots = /^[1-4],[1-4]$/.test(pair) && pair[0] !== pair[2] ? pair.split(",") : ["1", "2"];
+      faderMix = createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots });
+      watchFaders(faderMix, true);
+      connect();
+      document.addEventListener("click", () => faderMix({ type: "enable" }));
+      return;
+    }
 
     try {
       const res = await fetch("/api/state");

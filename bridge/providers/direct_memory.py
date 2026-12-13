@@ -145,6 +145,8 @@ class DirectMemoryProvider:
     ):
         self._sink = sink
         self._version = rekordbox_version
+        self.requested_version = rekordbox_version
+        self.discovery_enabled = True
         self._root = root or Path(__file__).resolve().parents[2]
         self._layout_root = layout_root or self._root
         self._swap_decks = load_swap_preference(self._root, swap_decks)
@@ -229,7 +231,12 @@ class DirectMemoryProvider:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        if payload.get("format") not in LAYOUT_FORMATS:
+        if not isinstance(payload, dict) or payload.get("format") not in LAYOUT_FORMATS:
+            return None
+        if not isinstance(payload.get("rekordbox_version"), str):
+            return None
+        target = _normalise(self._version)
+        if target == "unknown" or _normalise(payload["rekordbox_version"]) != target:
             return None
         if payload.get("validated") is not True:
             return None
@@ -269,6 +276,25 @@ class DirectMemoryProvider:
     ) -> None:
         try:
             while True:
+                # Switch layouts between scans on this task. A version change
+                # during a worker-thread scan must never relabel its addresses.
+                if self.requested_version != self._version or (
+                    not self.discovery_enabled and self._state is not None
+                ):
+                    self._close_process()
+                    self._state = None
+                    self._current_master_block = self._new_master_block = None
+                    self._new_master_seen = 0
+                    self._last_slot_selection = self._empty_slots_since = None
+                    last_master = last_available = None
+                    self._version = self.requested_version
+                    self._layout = self._load_layout()
+                    await self._sink.set_provider_connected(
+                        self.name, False, degraded=True, version=self._version
+                    )
+                if not self.discovery_enabled:
+                    await asyncio.sleep(1.0)
+                    continue
                 if self._layout is None:
                     available = await asyncio.to_thread(self._probe_access)
                     if available != last_available:
@@ -284,6 +310,9 @@ class DirectMemoryProvider:
 
                 if self._state is None:
                     self._state = await asyncio.to_thread(self._discover)
+                    if self.requested_version != self._version or not self.discovery_enabled:
+                        self._state = None
+                        continue
                     if self._state is None:
                         await self._sink.set_provider_connected(
                             self.name, False, degraded=True, version=self._version
@@ -319,6 +348,8 @@ class DirectMemoryProvider:
                     log.info("only one deck found; looking for the other one again")
                     previous = dict(self._state.numbers())
                     found = await asyncio.to_thread(self._discover)
+                    if self.requested_version != self._version or not self.discovery_enabled:
+                        continue
                     # Timed from the end of the attempt, not its start. Started
                     # at the beginning, a 25s discovery left 20s of polling out
                     # of every 45 and the loop spent most of its life blind.
@@ -329,6 +360,20 @@ class DirectMemoryProvider:
                             self._carry_over_decks, found, previous
                         )
                         self._state = found
+                        self._new_master_block = None
+                        self._new_master_seen = 0
+                        if (
+                            self._current_master_block in found._unconfirmed
+                            or found.deck_of(self._current_master_block) is None
+                        ):
+                            self._current_master_block = None
+                        if last_master in found._unconfirmed:
+                            # invalidate_deck withdraws this MASTER below. Do
+                            # not later clear a newly assigned identity again
+                            # when its reserved number is reused on first poll.
+                            last_master = None
+                        for block in found._unconfirmed:
+                            await self._sink.invalidate_deck(found.deck_of(block))
                         for block in carried:
                             log.info(
                                 "kept deck block 0x%X, which this pass did not return",
@@ -343,6 +388,8 @@ class DirectMemoryProvider:
                         self._pair_retry_after = PAIR_RETRY_SECONDS
 
                 reading = await asyncio.to_thread(self._poll)
+                if self.requested_version != self._version or not self.discovery_enabled:
+                    continue
                 if reading is None:
                     log.info("deck blocks no longer read; rediscovering")
                     self._state = None
@@ -395,6 +442,7 @@ class DirectMemoryProvider:
 
         try:
             self_scan = find_self_referential_slots(
+                expected_version=_normalise(self._version),
                 deltas=[delta], max_delta=0x2000, max_bytes=8 * 1024**3, max_matches=8192
             )
             key = f"0x{delta:X}"
@@ -412,7 +460,7 @@ class DirectMemoryProvider:
             candidates = [int(row["base"], 16) for row in probe["candidates"]]
             if not candidates:
                 return None
-            counts = count_pointer_references(candidates, max_bytes=8 * 1024**3)
+            counts = count_pointer_references(candidates, expected_pid=pid, max_bytes=8 * 1024**3)
             shortlist = [
                 base
                 for base in candidates
@@ -424,6 +472,7 @@ class DirectMemoryProvider:
             for index in range(0, len(shortlist), POINTER_TARGET_MAX):
                 scan = find_pointer_references(
                     shortlist[index : index + POINTER_TARGET_MAX],
+                    expected_pid=pid,
                     max_bytes=8 * 1024**3,
                     max_matches=128,
                 )
@@ -514,11 +563,11 @@ class DirectMemoryProvider:
         took turns being "deck 1" across five consecutive rediscoveries, each
         one erasing what the last had found.
 
-        Every carried address is re-checked against step 2's transport rule at
-        that address before it is kept, so nothing survives here merely because
-        it used to be a deck. Blocks this pass *did* find are appended above the
-        carried ones rather than inserted among them, for the same reason
-        ``adopt`` appends: a number that moves takes a deck's track with it.
+        Readable carried addresses reserve their old labels, but do not publish
+        positions until this discovery's MASTER slots confirm them. Their old
+        identity and motion evidence is withdrawn by the monitor. A newly
+        confirmed target can reuse an unconfirmed reservation, so a stale
+        startup object cannot consume a third label in a two-deck session.
         """
         if self._state is not None and found.pid != self._state.pid:
             # A different process. Old addresses mean nothing in it.
@@ -545,6 +594,10 @@ class DirectMemoryProvider:
         if not kept:
             return []
         found.keep_blocks(kept)
+        # Readability only proves a transport-shaped object still exists. It
+        # does not prove the new MASTER slots ever select it (September 13:
+        # the startup object survived and consumed a third deck label).
+        found._unconfirmed.update(kept)
         return sorted(kept)
 
     def _transport_seconds(
@@ -692,6 +745,8 @@ class DirectMemoryProvider:
                 else:
                     inconclusive = True
             if inconclusive:
+                self._new_master_block = None
+                self._new_master_seen = 0
                 # Too little agreement to move MASTER, and too much to call it
                 # "no master": something still points at a deck. Keep publishing
                 # the master already established and say nothing, rather than
@@ -725,6 +780,8 @@ class DirectMemoryProvider:
                     )
                 self._last_slot_selection = master
             if master is None:
+                self._new_master_block = None
+                self._new_master_seen = 0
                 positions = self._deck_positions(process, state, state.deck_blocks)
                 return None if not positions else (None, positions)
             previous_master = self._current_master_block
@@ -732,7 +789,7 @@ class DirectMemoryProvider:
             # their majority repeatedly selects is a deck by definition. A
             # transport-looking neighbour is not enough; one such guess once
             # consumed Deck 2 and pushed the actual MASTER into Deck 3.
-            if state.deck_of(master) is None:
+            if state.deck_of(master) is None or master in state._unconfirmed:
                 # A new deck costs a number that the admin page then shows, so
                 # it has to be more than a single reading. One odd value on one
                 # poll used to be enough, and produced a DECK 3 on a two-deck
@@ -797,6 +854,8 @@ class DirectMemoryProvider:
         """Play position for each block that still reads as one."""
         positions: dict[int, float] = {}
         for block in blocks:
+            if block in state._unconfirmed:
+                continue
             try:
                 payload = process.read(block + state.seconds_offset, 8)
             except OSError:
@@ -841,6 +900,7 @@ class _Discovered:
         "seconds_offset",
         "_deck_numbers",
         "_guessed",
+        "_unconfirmed",
     )
 
     def __init__(
@@ -884,6 +944,7 @@ class _Discovered:
         # Blocks the neighbour search picked by proximity rather than ones the
         # MASTER pointer named. Weaker evidence, and the first to give way.
         self._guessed: set[int] = set()
+        self._unconfirmed: set[int] = set()
 
     @property
     def deck_blocks(self) -> list[int]:
@@ -1017,7 +1078,19 @@ class _Discovered:
         getting a Deck 3 they do not own.
         """
         number = self._deck_numbers.get(block)
+        if number is not None:
+            self._unconfirmed.discard(block)
         if number is None:
+            # Reuse an inactive reservation before inventing Deck 3. No track
+            # association survives this reservation: the sink cleared it at
+            # rediscovery, before any new position can reach the engine.
+            if self._unconfirmed and not guessed:
+                displaced = min(self._unconfirmed, key=self._deck_numbers.get)
+                number = self._deck_numbers.pop(displaced)
+                self._unconfirmed.remove(displaced)
+                self._deck_numbers[block] = number
+                self.candidates = self.candidates | {block}
+                return number
             displaced = self._displaceable_guess() if not guessed else None
             if displaced is not None:
                 number = self._deck_numbers.pop(displaced)

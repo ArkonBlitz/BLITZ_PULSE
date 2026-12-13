@@ -166,18 +166,11 @@ def search(query: str, limit: int = 10, *, timeout: float = 10.0) -> list[dict]:
     return _parse(payload, limit)
 
 
-def check_embeddable(video_ids: list[str], *, timeout: float = 5.0) -> dict[str, bool]:
-    """Which of these can actually be played in the output page.
-
-    oEmbed needs no key and refuses (401/403) exactly the videos that have
-    embedding switched off, which is the failure the DJ must not discover on
-    stage. Anything that cannot be determined is reported as playable: a guess
-    that hides a working video is worse than one that shows a broken one, and
-    the DJ can see the result either way.
-    """
+def check_embeddable(video_ids: list[str], *, timeout: float = 5.0) -> dict[str, bool | None]:
+    """Cheap preliminary screen. Only the player can confirm playback."""
     import requests
 
-    def one(video_id: str) -> tuple[str, bool]:
+    def one(video_id: str) -> tuple[str, bool | None]:
         try:
             response = requests.get(
                 _OEMBED_URL.format(video_id=video_id),
@@ -185,10 +178,11 @@ def check_embeddable(video_ids: list[str], *, timeout: float = 5.0) -> dict[str,
                 timeout=timeout,
             )
         except requests.RequestException:
-            return video_id, True
-        if response.status_code in (401, 403):
+            return video_id, None
+        if response.status_code in (401, 403, 404, 410):
             return video_id, False
-        return video_id, True
+        # A network or quota block must not blacklist a working video.
+        return video_id, True if response.status_code == 200 else None
 
     if not video_ids:
         return {}

@@ -14,7 +14,9 @@ from server.matching.cache_db import CacheDB
 from server.matching.local_videos import LocalVideoIndex
 from server.matching.mapping_store import MappingStore
 from server.matching.youtube_api import YoutubeApiClient, YoutubeApiError, is_playable
-from server.matching.youtube_search import SearchUnavailable, search_candidates
+from server.matching.youtube_search import SearchUnavailable, matches_track, search_candidates
+from server.matching.normalize import track_key
+from server.matching import niconico
 from server.models import Candidate, VideoSource
 
 log = get_logger("match.resolver")
@@ -54,14 +56,42 @@ class Resolver:
         self._on_invalidated = on_invalidated
         self._bg_tasks: set[asyncio.Task] = set()
         self._fallback_idx = 0
+        self._recent_candidates: dict[str, list[Candidate]] = {}
         self.last_lookup_source = "none"  # manual_mapping|local_video|cache|youtube_search|fallback
+
+    def _output_rejected(self, video_id: str) -> bool:
+        check = getattr(self._client, "output_rejected", None)
+        return bool(check and check(video_id))
+
+    def _pick(self, track: TrackInfo, candidates: list[Candidate]) -> Candidate | None:
+        key = track_key(track.artist, track.title)
+        self._recent_candidates[key] = candidates
+        if len(self._recent_candidates) > 64:
+            self._recent_candidates.pop(next(iter(self._recent_candidates)))
+        return next((c for c in candidates if c.embeddable is True
+                     and c.score >= self._config.youtube.auto_accept_score_threshold
+                     and matches_track(track.artist, track.title, c)
+                     and not self._output_rejected(c.video_id)), None)
+
+    def after_nico_error(self, artist, title, candidates):
+        # Only reuse a verified match from the same track. Never run a second search.
+        cfg = self._config.youtube
+        if cfg.enabled and cfg.auto_search_enabled:
+            for c in candidates:
+                if (not c.video_id.startswith("nico:") and c.embeddable is True
+                        and c.score >= cfg.auto_accept_score_threshold
+                        and matches_track(artist, title, c)
+                        and not self._output_rejected(c.video_id)
+                        and not self._blacklist.is_blocked(c.video_id, c.channel_id)):
+                    return self._youtube_source(c.video_id, c.title, c.channel)
+        return self.fallback_source()
 
     def local_source(self, path: Path) -> VideoSource:
         rel = path.relative_to(self._config.resolve_path(self._config.local_video.directory))
         return VideoSource(kind="local", play_url=f"/media/local/{rel.as_posix()}", label=path.name)
 
     def _youtube_source(self, video_id: str, label: str, channel_name: str | None = None) -> VideoSource:
-        return VideoSource(kind="youtube", video_id=video_id, label=label, channel_name=channel_name)
+        return VideoSource(kind="niconico" if video_id.startswith("nico:") else "youtube", video_id=video_id, label=label, channel_name=channel_name)
 
     def fallback_source(self) -> VideoSource:
         directory = self._config.fallback.directory
@@ -79,6 +109,19 @@ class Resolver:
                 return VideoSource(kind="fallback", play_url=f"/media/fallback_dir/{rel.as_posix()}", label=chosen.name)
         return VideoSource(kind="fallback", play_url="/media/fallback.mp4", label="fallback")
 
+    def _nico_enabled(self):
+        return getattr(self._config.youtube, "niconico_enabled", False)
+
+    async def _search(self, artist, title, force=False):
+        cfg = self._config.youtube
+        yt = asyncio.to_thread(search_candidates, self._config, artist, title, self._blacklist,
+                               self._client) if (force or cfg.auto_search_enabled) and cfg.enabled and self._client.available else None
+        nico = asyncio.to_thread(niconico.search, artist, title, self._blacklist,
+                                 self._client) if self._nico_enabled() else None
+        hits = await niconico.combined(yt, nico)
+        return [c for c in hits if force or (self._nico_enabled() if c.video_id.startswith("nico:")
+                                             else cfg.auto_search_enabled)]
+
     async def resolve(self, track: TrackInfo) -> tuple[VideoSource, list[Candidate]]:
         artist, title = track.artist, track.title
 
@@ -93,9 +136,14 @@ class Resolver:
                     self.last_lookup_source = "manual_mapping"
                     return self.local_source(path), []
                 log.warning("mapped local file missing: %s", path)
+            elif mapped["type"] == "niconico":
+                vid = mapped["video_id"]
+                if niconico.extract(vid) == vid and not self._output_rejected(vid):
+                    self.last_lookup_source = "manual_mapping"
+                    return self._youtube_source(vid, f"{artist} - {title}"), []
             elif mapped["type"] == "youtube":
                 video_id = mapped["video_id"]
-                if await self._quick_check_playable(video_id):
+                if not self._output_rejected(video_id) and await self._quick_check_playable(video_id):
                     self.last_lookup_source = "manual_mapping"
                     return self._youtube_source(video_id, f"{artist} - {title}"), []
                 log.warning("Manual Mapping invalid: video_id=%s is no longer playable", video_id)
@@ -119,34 +167,35 @@ class Resolver:
                 if p.exists():
                     self.last_lookup_source = "cache"
                     return self.local_source(p), []
-            elif cached["source_type"] == "youtube" and cached["youtube_video_id"]:
+            elif (cached["source_type"] in ("youtube", "niconico") and cached["youtube_video_id"]
+                  and (cached["source_type"] != "niconico" or self._nico_enabled()
+                       or cached.get("manual_override"))
+                  and not self._output_rejected(cached["youtube_video_id"])):
                 video_id = cached["youtube_video_id"]
                 source = self._youtube_source(
                     video_id, cached.get("youtube_title") or f"{artist} - {title}",
                     cached.get("youtube_channel_name"),
                 )
-                if self._is_stale(cached.get("youtube_last_verified")):
+                if cached["source_type"] == "youtube" and self._is_stale(cached.get("youtube_last_verified")):
                     self._spawn_bg(self._background_reverify(track, video_id))
                 self.last_lookup_source = "cache"
-                return source, []
+                return source, self._recent_candidates.get(track_key(artist, title), [])
         else:
             log.info("Cache: MISS")
 
-        if not self._config.youtube.auto_search_enabled:
+        if not self._config.youtube.auto_search_enabled and not self._nico_enabled():
             # Live playback is mapping-led. Existing cache entries remain useful,
             # but a previously unseen track must be chosen by the DJ through
             # force_search() or the mapping UI rather than guessed automatically.
             self.last_lookup_source = "manual_only"
             return self.fallback_source(), []
 
-        if not self._config.youtube.enabled or not self._client.available:
+        if not self._nico_enabled() and (not self._config.youtube.enabled or not self._client.available):
             self.last_lookup_source = "fallback"
             return self.fallback_source(), []
 
         try:
-            candidates = await asyncio.to_thread(
-                search_candidates, self._config, artist, title, self._blacklist, self._client
-            )
+            candidates = await self._search(artist, title)
         except SearchUnavailable as exc:
             # The question was never asked. Fall back for now so something plays,
             # but say so, because this one is worth asking again — unlike "no
@@ -155,43 +204,40 @@ class Resolver:
             self.last_lookup_source = "unavailable"
             return self.fallback_source(), []
 
+        if not self._config.youtube.auto_search_enabled and not self._nico_enabled():
+            return self.fallback_source(), candidates
         if not candidates:
             log.warning("no YouTube candidates found, using fallback")
             self.last_lookup_source = "fallback"
             return self.fallback_source(), []
 
-        top = candidates[0]
-        if top.score >= self._config.youtube.auto_accept_score_threshold and top.embeddable is not False:
+        top = self._pick(track, candidates)
+        if top is not None:
             log.info("Embedded Playback Verified: %s (score=%.1f)", top.video_id, top.score)
             source = self._youtube_source(top.video_id, top.title, top.channel)
             await self._cache.upsert_youtube(
                 artist, title, top.video_id, top.title, top.channel_id, top.channel,
                 embeddable=True,
             )
-            self.last_lookup_source = "youtube_search"
+            self.last_lookup_source = source.kind + "_search"
             return source, candidates
 
-        log.info(
-            "top candidate score %.1f below threshold %.1f, using fallback pending review",
-            top.score, self._config.youtube.auto_accept_score_threshold,
-        )
+        log.info("No verified track match, using fallback pending review")
         self.last_lookup_source = "fallback"
         return self.fallback_source(), candidates
 
     async def force_search(self, track: TrackInfo) -> tuple[VideoSource, list[Candidate]]:
         """Explicit "re-search" from the admin UI: bypasses mapping/local/cache and always hits
         the YouTube Data API fresh (still respects the search rate limit inside the client)."""
-        if not self._config.youtube.enabled or not self._client.available:
+        if not self._nico_enabled() and (not self._config.youtube.enabled or not self._client.available):
             return self.fallback_source(), []
 
-        candidates = await asyncio.to_thread(
-            search_candidates, self._config, track.artist, track.title, self._blacklist, self._client
-        )
+        candidates = await self._search(track.artist, track.title, force=True)
         if not candidates:
             return self.fallback_source(), []
 
-        top = candidates[0]
-        if top.score >= self._config.youtube.auto_accept_score_threshold and top.embeddable is not False:
+        top = self._pick(track, candidates)
+        if top is not None:
             source = self._youtube_source(top.video_id, top.title, top.channel)
             await self._cache.upsert_youtube(
                 track.artist, track.title, top.video_id, top.title, top.channel_id, top.channel,
@@ -209,7 +255,7 @@ class Resolver:
         )
         if save_mapping:
             self._mapping.set(
-                track.artist, track.title, {"type": "youtube", "video_id": candidate.video_id}
+                track.artist, track.title, {"type": "niconico" if candidate.video_id.startswith("nico:") else "youtube", "video_id": candidate.video_id}
             )
         return self._youtube_source(candidate.video_id, candidate.title, candidate.channel)
 
@@ -221,7 +267,7 @@ class Resolver:
             return True  # don't break DJ flow over a transient API error
         info = status.get(video_id)
         if info is None:
-            return True  # verification unavailable — trust the manual mapping
+            return not self._client.available  # A successful API lookup omitted this id.
         return is_playable(info)
 
     def _is_stale(self, last_verified: str | None) -> bool:

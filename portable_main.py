@@ -118,6 +118,7 @@ def main() -> None:
         build_app(config)
         required = (
             RESOURCE_ROOT / "bridge" / "layouts" / "7.2.18.json",
+            RESOURCE_ROOT / "bridge" / "layouts" / "7.3.0.json",
             RESOURCE_ROOT / "bridge" / "web" / "diagnostic.html",
             RESOURCE_ROOT / "server" / "web" / "static" / "admin.html",
         )

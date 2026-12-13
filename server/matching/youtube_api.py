@@ -52,6 +52,17 @@ class YoutubeApiClient:
         self._rate_limit_failures = 0
         # Searches run on worker threads, one per track being resolved.
         self._cooldown = threading.Lock()
+        self._output_errors: dict[str, float] = {}
+
+    def report_output_error(self, video_id: str, code: int) -> None:
+        # 5 and 153 can be player/environment problems, not a ban on the film.
+        if code in (100, 101, 150) or (code == 0 and video_id.startswith('nico:')):
+            now = time.monotonic()
+            self._output_errors = {k: v for k, v in self._output_errors.items() if v > now}
+            self._output_errors[video_id] = now + 600
+
+    def output_rejected(self, video_id: str) -> bool:
+        return self._output_errors.get(video_id, 0) > time.monotonic()
 
     @property
     def available(self) -> bool:
@@ -118,6 +129,7 @@ class YoutubeApiClient:
             "type": "video",
             "videoEmbeddable": "true",
             "videoSyndicated": "true",
+            "regionCode": self._config.youtube.region_code.upper(),
             "maxResults": max_results,
             "key": self._api_key,
         }
@@ -128,7 +140,7 @@ class YoutubeApiClient:
         try:
             resp = requests.get(_SEARCH_URL, params=params, timeout=10)
         except requests.RequestException as exc:
-            raise YoutubeApiError(f"network error calling search.list: {exc}") from exc
+            raise YoutubeApiError("YouTube 検索の通信に失敗しました") from None
 
         if resp.status_code == 403:
             reason = _extract_reason(resp)
@@ -173,7 +185,7 @@ class YoutubeApiClient:
             resp = requests.get(_VIDEOS_URL, params=params, timeout=10)
             resp.raise_for_status()
         except requests.RequestException as exc:
-            raise YoutubeApiError(f"network error calling videos.list: {exc}") from exc
+            raise YoutubeApiError("YouTube 再生可否の確認に失敗しました") from None
 
         result: dict[str, dict] = {}
         for item in resp.json().get("items", []):
@@ -185,7 +197,10 @@ class YoutubeApiClient:
                 "embeddable": status.get("embeddable", False),
                 "privacy_status": status.get("privacyStatus"),
                 "upload_status": status.get("uploadStatus"),
+                "region_code": self._config.youtube.region_code.upper(),
                 "blocked_regions": region.get("blocked", []),
+                "allowed_regions": region.get("allowed"),
+                "age_restricted": content_details.get("contentRating", {}).get("ytRating") == "ytAgeRestricted",
                 "channel_id": snippet.get("channelId"),
                 "channel_title": snippet.get("channelTitle"),
                 "title": snippet.get("title"),
@@ -205,6 +220,12 @@ def _extract_reason(resp) -> str:
 
 
 def is_playable(status: dict) -> bool:
+    region = status.get("region_code", "JP")
+    allowed = status.get("allowed_regions")
+    if region in status.get("blocked_regions", []) or (allowed is not None and region not in allowed):
+        return False
+    if status.get("age_restricted"):
+        return False
     if not status.get("embeddable", False):
         return False
     if status.get("privacy_status") not in ("public", "unlisted"):

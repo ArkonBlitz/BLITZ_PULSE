@@ -1,0 +1,57 @@
+{
+  "format": "blitzpulse-rekordbox-layout-v1",
+  "rekordbox_version": "7.3.0",
+  "validated": true,
+  "provides": [
+    "master_transport_block",
+    "master_position_seconds"
+  ],
+  "does_not_provide": [
+    "deck_number",
+    "track_identity",
+    "play_state"
+  ],
+  "validation_note": "Windows 7.3.0.0379, 2026-12-13. Independent startup discovery before and after a restart. Each run tested playback, pause and a manual MASTER change with no rediscovery. The initial confirmation polls were outside each timed window. Deck labels and play state are inferred by the application.",
+  "discovery": {
+    "step_1_enumerate_objects": {
+      "self_pointer_delta": "0xA0"
+    },
+    "step_2_keep_transports": {
+      "frames_offset": "0x10",
+      "seconds_offset": "0x18",
+      "sample_rates": [
+        44100,
+        48000
+      ],
+      "relative_tolerance": 0.001,
+      "keep_zero_position": true
+    },
+    "step_3_pick_the_master": {
+      "min_referrers": 10,
+      "granule_shift": 16
+    }
+  },
+  "runtime": {
+    "master_pointer_slots": {
+      "quorum": 3
+    }
+  },
+  "evidence": [
+    {
+      "pid": 30832,
+      "candidates": 193,
+      "pointer_slots": 21,
+      "playing_rate": 1.065,
+      "stopped_advance_seconds": 0.0,
+      "master_changed_without_rediscovery": true
+    },
+    {
+      "pid": 29948,
+      "candidates": 167,
+      "pointer_slots": 21,
+      "playing_rate": 1.071,
+      "stopped_advance_seconds": 0.0,
+      "master_changed_without_rediscovery": true
+    }
+  ]
+}

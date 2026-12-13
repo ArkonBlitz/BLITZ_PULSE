@@ -48,6 +48,7 @@
       deckSlotsAutoSelected = true;
     }
 
+    updateMixUrl();
     const choices = [...new Set(["1", "2", "3", "4", ...detected])]
       .sort((a, b) => Number(a) - Number(b));
     for (const slot of ["1", "2"]) {
@@ -176,7 +177,7 @@
       for (const m of items) {
         const li = document.createElement("li");
         const name = (m.artist || m.title) ? `${m.artist} - ${m.title}` : m.key;
-        const target = m.type === "local" ? (m.path || "") : `https://youtu.be/${m.video_id}`;
+        const target = m.type === "local" ? (m.path || "") : m.type === "niconico" ? `https://www.nicovideo.jp/watch/${m.video_id.slice(5)}` : `https://youtu.be/${m.video_id}`;
         const info = document.createElement("div");
         info.className = "cand-info";
         info.innerHTML = `
@@ -206,8 +207,9 @@
       if (!body.path) { alert("ローカル動画を選択してください"); return; }
     } else {
       body.video = document.getElementById("premap-youtube").value.trim();
-      if (!body.video) { alert("YouTubeのURLか動画IDを入力してください"); return; }
+      if (!body.video) { alert("YouTube・ニコニコのURLか動画IDを入力してください"); return; }
     }
+    if (!await checkMappingPlayback(body)) return;
     const res = await fetch("/api/mapping", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -235,7 +237,7 @@
     const res = await fetch("/api/mapping/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artist, title, query }),
+      body: JSON.stringify({ artist, title, query, provider: document.getElementById("search-provider").value }),
     }).catch(() => null);
     if (!res || !res.ok) {
       const detail = res ? (await res.json().catch(() => ({}))).detail : null;
@@ -276,7 +278,9 @@
     thumb.className = "cand-thumb";
     thumb.loading = "lazy";
     thumb.alt = "";
-    thumb.src = c.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(c.video_id)}/mqdefault.jpg`;
+    const nico = c.video_id.startsWith("nico:");
+    if (nico && !c.thumbnail) thumb.hidden = true;
+    else thumb.src = c.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(c.video_id)}/mqdefault.jpg`;
 
     const main = document.createElement("div");
     main.className = "cand-main";
@@ -294,9 +298,11 @@
       badge.textContent = text;
       badges.appendChild(badge);
     };
+    addBadge(nico ? "ニコニコ" : "YouTube");
     if (c.duration) addBadge(c.duration);
     if (c.live) addBadge("ライブ配信", "warn");
     if (c.embeddable === false) addBadge("埋め込み不可", "bad");
+    if (c.embeddable == null) addBadge("再生未確認", "warn");
     main.appendChild(heading);
     main.appendChild(meta);
     if (badges.childElementCount) main.appendChild(badges);
@@ -306,13 +312,14 @@
     const pick = document.createElement("button");
     pick.className = "primary";
     pick.textContent = "これで登録";
-    pick.disabled = !canRegister;
+    pick.disabled = !canRegister || c.embeddable === false;
+    if (c.embeddable === false) pick.textContent = "登録不可";
     pick.onclick = () => window.registerMappingCandidate(artist, title, c.video_id);
     const open = document.createElement("a");
-    open.href = `https://www.youtube.com/watch?v=${encodeURIComponent(c.video_id)}`;
+    open.href = nico ? "https://www.nicovideo.jp/watch/" + c.video_id.slice(5) : `https://www.youtube.com/watch?v=${encodeURIComponent(c.video_id)}`;
     open.target = "_blank";
     open.rel = "noopener";
-    open.textContent = "YouTubeで見る";
+    open.textContent = nico ? "ニコニコで見る" : "YouTubeで見る";
     actions.appendChild(pick);
     actions.appendChild(open);
 
@@ -324,10 +331,12 @@
   }
 
   window.registerMappingCandidate = async (artist, title, videoId) => {
+    const body = { artist, title, type: "youtube", video: videoId };
+    if (!await checkMappingPlayback(body)) return;
     const res = await fetch("/api/mapping", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artist, title, type: "youtube", video: videoId }),
+      body: JSON.stringify(body),
     }).catch(() => null);
     if (!res || !res.ok) {
       const detail = res ? (await res.json().catch(() => ({}))).detail : null;
@@ -398,12 +407,18 @@
       box.innerHTML = "";
       return;
     }
-    const current = deck.source_label || "";
-    box.innerHTML = candidates.map((c) => {
-      const chosen = current && c.title && current.includes(c.title) ? " is-current" : "";
-      return `<button class="deck-cand${chosen}" onclick="pickDeckCandidate('${escapeHtml(deckKey)}','${escapeHtml(c.video_id)}')">
-        <span class="cand-title">${escapeHtml(c.title)}</span>
-        <span class="cand-meta">${escapeHtml(c.channel)} · ${escapeHtml(String(c.score))}</span>
+    const current = deck.preload_source?.video_id;
+    const signature = JSON.stringify([current, candidates]);
+    if (box.dataset.results === signature && box.childElementCount) return;
+    box.dataset.results = signature;
+    box.scrollTop = 0;
+    box.innerHTML = candidates.map((c, i) => {
+      const chosen = current === c.video_id ? " is-current" : "";
+      return `<button class="deck-cand${chosen}" ${c.embeddable === false ? "disabled" : ""} onclick="pickDeckCandidate('${escapeHtml(deckKey)}','${escapeHtml(c.video_id)}')">
+        <span class="hint">${i + 1}</span>
+        ${c.thumbnail ? `<img loading="lazy" width="64" height="36" alt="" src="${escapeHtml(c.thumbnail)}">` : ""}
+        <span class="cand-title">${escapeHtml(c.title)}${c.embeddable == null ? " · 再生未確認" : ""}</span>
+        <span class="cand-meta">${c.video_id.startsWith("nico:") ? "ニコニコ" : "YouTube"} · ${escapeHtml(c.channel)} · ${escapeHtml(String(c.score))}</span>
       </button>`;
     }).join("");
   }
@@ -471,8 +486,9 @@
       if (!body.path) { alert("ローカル動画を選択してください"); return; }
     } else {
       body.video = document.getElementById(`deck${n}-youtube`).value.trim();
-      if (!body.video) { alert("YouTubeのURLか動画IDを入力してください"); return; }
+      if (!body.video) { alert("YouTube・ニコニコのURLか動画IDを入力してください"); return; }
     }
+    if (!await checkMappingPlayback(body)) return;
     const res = await fetch("/api/mapping", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -572,6 +588,48 @@
     try {
       const res = await fetch("/api/config");
       const cfg = await res.json();
+      const auto = document.getElementById("yt-auto");
+      const note = document.getElementById("yt-auto-note");
+      const nico = document.getElementById("nico-auto");
+      nico.checked = cfg.niconico_enabled;
+      nico.disabled = false;
+      nico.onchange = async () => {
+        nico.disabled = true;
+        try {
+          const res = await fetch("/api/niconico/auto", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: nico.checked })
+          });
+          if (!res.ok) throw new Error();
+          if (!(await res.json()).persisted) alert("設定は今回の起動中のみ有効です。");
+        } catch { nico.checked = !nico.checked; alert("設定の変更に失敗しました。"); }
+        finally { nico.disabled = false; }
+      };
+      auto.checked = cfg.auto_search_enabled;
+      const update = () => {
+        auto.disabled = !cfg.auto_search_available && !auto.checked;
+        note.textContent = !cfg.auto_search_available ? "APIキー未設定またはYouTube連携が無効です。"
+          : auto.checked ? "オン · 未登録曲の候補を最大20件表示" : "YouTube自動検索オフ";
+      };
+      update();
+      auto.onchange = async () => {
+        const enabled = auto.checked;
+        auto.disabled = true;
+        try {
+          const response = await fetch("/api/youtube/auto", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled })
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail);
+          update();
+          if (!data.persisted) note.textContent += "（今回の起動中のみ）";
+        } catch (error) {
+          auto.checked = !enabled;
+          update();
+          note.textContent = error.message || "設定を変更できませんでした。";
+        }
+      };
       if (typeof cfg.crossfade_ms === "number") {
         document.getElementById("crossfade").value = cfg.crossfade_ms;
         document.getElementById("crossfade-val").textContent = `${cfg.crossfade_ms}ms`;
@@ -731,7 +789,50 @@
     ws.onerror = () => ws.close();
   }
 
+  function updateMixUrl() {
+    const pair = deckSlots["1"] + "," + deckSlots["2"];
+    const url = document.getElementById("mix-url");
+    const next = location.origin + "/output?mix=flx4" + (pair === "1,2" ? "" : "&decks=" + pair);
+    if (url.value !== next) url.value = next;
+    document.querySelector('label[for="flx4-left"]').textContent = "左 · Deck " + deckSlots["1"];
+    document.querySelector('label[for="flx4-right"]').textContent = "右 · Deck " + deckSlots["2"];
+  }
+
+  function initFaders() {
+    const url = document.getElementById("mix-url");
+    updateMixUrl();
+    const copy = document.getElementById("mix-copy");
+    copy.onclick = async () => {
+      url.select();
+      try {
+        await navigator.clipboard.writeText(url.value);
+        copy.textContent = "コピー済み";
+      } catch { copy.textContent = "Ctrl+C"; }
+      setTimeout(() => { copy.textContent = "コピー"; }, 2000);
+    };
+    let disconnect;
+    const monitor = document.getElementById("flx4-monitor");
+    monitor.addEventListener("toggle", () => {
+      if (disconnect) disconnect();
+      disconnect = null;
+      if (!monitor.open) return;
+      disconnect = watchFaders(msg => {
+        document.getElementById("flx4-status").textContent = msg.status === "busy"
+          ? "MIDI入力を開けません。再接続中です。" : msg.status !== "connected"
+          ? "DDJ-FLX4を接続してください。" : msg.levels.includes(null)
+          ? "左右の縦フェーダーを一度ずつ動かしてください。" : "MIDI入力を受信中";
+        ["left", "right"].forEach((side, i) => {
+          const id = "flx4-" + side;
+          const value = msg.levels[i];
+          document.getElementById(id).value = value ?? 0;
+          document.getElementById(id + "-val").textContent = value == null ? "—" : Math.round(value * 100 / 127) + "%";
+        });
+      });
+    });
+  }
+
   async function init() {
+    initFaders();
     initCollapsibles();
     initAdminMenu();
     initXfader();

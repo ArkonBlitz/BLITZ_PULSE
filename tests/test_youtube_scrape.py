@@ -177,9 +177,9 @@ class ManualSearchTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertFalse(result[0].embeddable)
 
-    def test_an_unverifiable_video_is_treated_as_playable(self):
+    def test_an_unverifiable_video_requires_preview(self):
         result = self._run(self._entries("aaa"))
-        self.assertTrue(result[0].embeddable)
+        self.assertIsNone(result[0].embeddable)
 
     def test_a_page_that_cannot_be_read_surfaces_as_search_unavailable(self):
         with mock.patch.object(

@@ -16,4 +16,6 @@ class ConfigExampleTests(unittest.TestCase):
         self.assertIsInstance(raw, dict)
         self.assertTrue(raw["youtube"]["enabled"])
         self.assertFalse(raw["youtube"]["auto_search_enabled"])
-        self.assertEqual(raw["youtube"]["max_results_per_query"], 8)
+        self.assertEqual(raw["youtube"]["max_results_per_query"], 25)
+        self.assertEqual(raw["youtube"]["max_candidates"], 20)
+        self.assertEqual(raw["youtube"]["manual_results"], 20)

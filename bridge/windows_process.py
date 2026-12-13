@@ -103,6 +103,7 @@ class MemoryRegion:
 
 
 _kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_kernel32.CloseHandle.argtypes = [wt.HANDLE]
 _kernel32.OpenProcess.restype = wt.HANDLE
 _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 _kernel32.ReadProcessMemory.restype = wt.BOOL
@@ -132,6 +133,32 @@ def _win_error(action: str) -> OSError:
     return OSError(ctypes.get_last_error(), action)
 
 
+def product_version(path: Path) -> str | None:
+    """Read the numeric product version from the EXE's VS_FIXEDFILEINFO on disk."""
+    api = ctypes.WinDLL("version")
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if size <= 0:
+        return None
+    data = ctypes.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(str(path), 0, size, data):
+        return None
+    info = ctypes.POINTER(wt.DWORD)()
+    length = wt.UINT()
+    if not api.VerQueryValueW(data, "\\", ctypes.byref(info), ctypes.byref(length)):
+        return None
+    if length.value < 24 or info[0] != 0xFEEF04BD:
+        return None
+    return f"{info[4] >> 16}.{info[4] & 0xffff}.{info[5] >> 16}"
+
+
+def running_version() -> str | None:
+    try:
+        with ReadOnlyWindowsProcess("rekordbox.exe", query_only=True) as process:
+            return product_version(process.image_path())
+    except OSError:
+        return None
+
+
 def find_process_id(executable_name: str) -> int:
     snapshot = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == wt.HANDLE(-1).value:
@@ -152,11 +179,11 @@ def find_process_id(executable_name: str) -> int:
 class ReadOnlyWindowsProcess:
     """Generic Windows READ ONLY process access; it never requests write/operation rights."""
 
-    def __init__(self, executable_name: str):
+    def __init__(self, executable_name: str, *, query_only: bool = False):
         self.executable_name = executable_name
         self.pid = find_process_id(executable_name)
         self._handle = _kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            PROCESS_QUERY_LIMITED_INFORMATION | (0 if query_only else PROCESS_VM_READ),
             False,
             self.pid,
         )

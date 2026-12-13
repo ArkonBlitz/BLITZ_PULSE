@@ -766,12 +766,9 @@ class EventEngine:
             for number, state in self.decks.items()
             if number != deck and state.track is not None
         ]
-        if not candidates:
+        if len(candidates) != 1:
             return False
-        source = max(
-            candidates,
-            key=lambda number: self._deck_timing.get(number, (None, 0.0))[1],
-        )
+        source = candidates[0]
         source_state = self.decks[source]
         target_state = self.decks[deck]
         track = source_state.track
@@ -814,6 +811,42 @@ class EventEngine:
             None, received, allow_stopped=True, force_stopped=True
         )
         return True
+
+    async def invalidate_deck(self, deck: int) -> None:
+        """Withdraw a transport association the new discovery cannot confirm.
+
+        This is a provider withdrawal, including its timing evidence, rather
+        than a user clearing a cued track. A reused label must start empty.
+        """
+        if deck not in self.decks:
+            return
+        task = self._deck_settle_tasks.pop(deck, None)
+        if task:
+            task.cancel()
+        if self.tempo_master_deck == deck:
+            await self.observe_tempo_master(None)
+        if self.audible_deck == deck:
+            self.audible_deck = None
+        self.decks[deck] = DeckState(deck=deck)
+        self._deck_fields[deck] = {"artist": "", "title": "", "album": "", "track_id": ""}
+        for values in (
+            self._deck_timing, self._deck_track_source, self._deck_started_at,
+            self._deck_moving, self._deck_reset_at, self._last_positions,
+            self._movement_streak, self._last_progress_at,
+        ):
+            values.pop(deck, None)
+        for values in (self._deck_seen, self._deck_link_seen, self._deck_unknown):
+            values.discard(deck)
+        self._recent_load_identities = {
+            key: value for key, value in self._recent_load_identities.items()
+            if value[0] != deck
+        }
+        self._last_master_track_key = None
+        await self._emit(
+            "deck_track_cleared", source_timestamp=None,
+            received_timestamp=time.time(), deck=deck,
+        )
+        log.info("[DECK%d] withdrawn pending MASTER confirmation", deck)
 
     async def clear_inactive_deck_identity(self, deck: int) -> bool:
         """Forget a stale title only when doing so cannot interrupt playback.

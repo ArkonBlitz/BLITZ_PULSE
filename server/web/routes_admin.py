@@ -17,6 +17,8 @@ from server.config import persist_local_video_directory, persist_scalar
 from server.detection.base import TrackInfo
 from server.logging_setup import get_logger
 from server.matching.normalize import track_key
+from server.matching import niconico
+from server.matching.youtube_api import YoutubeApiError, is_playable
 from server.matching.youtube_search import (
     SearchUnavailable,
     manual_query,
@@ -82,8 +84,12 @@ async def api_state(request: Request):
 
 @router.get("/api/config")
 async def api_config(request: Request):
-    video = request.app.state.ctx.config.video
+    ctx = request.app.state.ctx
+    video = ctx.config.video
     return {
+        "niconico_enabled": ctx.config.youtube.niconico_enabled,
+        "auto_search_enabled": ctx.config.youtube.auto_search_enabled,
+        "auto_search_available": ctx.config.youtube.enabled and ctx.youtube_client.available,
         "scaling_mode": video.scaling_mode,
         "background": video.background,
         "crossfade_ms": video.crossfade_ms,
@@ -93,6 +99,35 @@ async def api_config(request: Request):
         "idle_fallback_seconds": video.idle_fallback_seconds,
         "youtube_overscan": video.youtube_overscan,
     }
+
+
+class AutoSearchRequest(BaseModel):
+    enabled: bool
+
+
+@router.post("/api/youtube/auto")
+async def set_auto_search(body: AutoSearchRequest, request: Request):
+    ctx = request.app.state.ctx
+    settings = ctx.config.youtube
+    if body.enabled and not (settings.enabled and ctx.youtube_client.available):
+        raise HTTPException(400, "自動検索にはYouTube連携と保存先の.envにAPIキーが必要です。")
+    try:
+        persisted = persist_scalar("youtube", "auto_search_enabled", body.enabled)
+    except OSError:
+        persisted = False
+    settings.auto_search_enabled = body.enabled
+    return {"enabled": body.enabled, "persisted": persisted}
+
+
+@router.post("/api/niconico/auto")
+async def set_nico_search(body: AutoSearchRequest, request: Request):
+    settings = request.app.state.ctx.config.youtube
+    try:
+        persisted = persist_scalar("youtube", "niconico_enabled", body.enabled)
+    except OSError:
+        persisted = False
+    settings.niconico_enabled = body.enabled
+    return {"enabled": body.enabled, "persisted": persisted}
 
 
 class CrossfadeRequest(BaseModel):
@@ -125,6 +160,7 @@ async def api_set_crossfade(body: CrossfadeRequest, request: Request):
 
 class SelectRequest(BaseModel):
     video_id: str
+    playback_checked_id: str | None = None
     save_mapping: bool = False
 
 
@@ -135,6 +171,11 @@ async def api_select(body: SelectRequest, request: Request):
     if state.current_track is None:
         raise HTTPException(400, "no track currently detected")
 
+    track = state.current_track
+    _check_video_id(ctx, body.video_id)
+    await _validate_selection(ctx, body.video_id, body.playback_checked_id)
+    if state.current_track is not track:
+        raise HTTPException(409, "再生曲が変わりました。選び直してください。")
     candidate = next((c for c in state.candidates if c.video_id == body.video_id), None)
     if candidate is None:
         candidate = Candidate(
@@ -474,6 +515,8 @@ def _extract_video_id(value: str) -> str | None:
     """Accepts a bare 11-char video id or any common YouTube URL form
     (watch?v=, youtu.be/, shorts/, embed/, live/)."""
     value = value.strip()
+    if nico := niconico.extract(value):
+        return nico
     if _YT_ID_RE.match(value):
         return value
     try:
@@ -484,7 +527,7 @@ def _extract_video_id(value: str) -> str | None:
     candidate = ""
     if host == "youtu.be":
         candidate = parsed.path.lstrip("/").split("/")[0]
-    elif host.endswith("youtube.com"):
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
         if parsed.path == "/watch":
             candidate = parse_qs(parsed.query).get("v", [""])[0]
         else:
@@ -511,6 +554,7 @@ async def api_mappings(request: Request):
 
 
 class MappingSearchRequest(BaseModel):
+    provider: str = "youtube"
     artist: str = ""
     title: str = ""
     # Free text, for when the artist and title alone do not find it — "化物語 ED
@@ -520,38 +564,28 @@ class MappingSearchRequest(BaseModel):
 
 @router.post("/api/mapping/search")
 async def api_mapping_search(body: MappingSearchRequest, request: Request):
-    """Search YouTube for an arbitrary artist/title, so the pre-mapping form can
-    offer candidates to click instead of the DJ pasting a URL.
-
-    Two backends, chosen by ``youtube.search_backend``. The default reads the
-    public results page: no API key to create, no daily quota, and no 429
-    arriving mid-set. The API path is kept for anyone who has a key and wants
-    the ranked, embed-verified shortlist instead.
-    """
+    """Search selected catalogs without altering playback or cache."""
     ctx = request.app.state.ctx
     artist, title = body.artist.strip(), body.title.strip()
     query = body.query.strip() or manual_query(artist, title)
     if not query:
         raise HTTPException(400, "検索語かArtist/Titleを入力してください")
-    if not ctx.config.youtube.enabled:
-        raise HTTPException(400, "YouTube連携が無効になっています")
-
-    scraping = ctx.config.youtube.search_backend != "api"
-    if not scraping and not ctx.youtube_client.available:
-        raise HTTPException(400, "YouTube APIキーが設定されていません")
-
+    if body.provider not in ("youtube", "niconico", "both"):
+        raise HTTPException(400, "検索先が不明です")
+    cfg = ctx.config.youtube
+    yt = nico = None
+    if body.provider != "niconico" and cfg.enabled:
+        if cfg.search_backend != "api" and not (cfg.auto_search_enabled and ctx.youtube_client.available):
+            yt = asyncio.to_thread(manual_search, ctx.config, query, ctx.blacklist, limit=20)
+        elif ctx.youtube_client.available:
+            yt = asyncio.to_thread(search_candidates, ctx.config, artist, title, ctx.blacklist,
+                                   ctx.youtube_client, query=query)
+    if body.provider != "youtube":
+        nico = asyncio.to_thread(niconico.search, artist, title, ctx.blacklist, ctx.youtube_client, query)
+    if not yt and not nico:
+        raise HTTPException(400, "YouTube連携とAPIキーの設定を確認してください")
     try:
-        if scraping:
-            candidates = await asyncio.to_thread(
-                manual_search, ctx.config, query, ctx.blacklist
-            )
-        else:
-            # search_candidates directly (not resolver.force_search): force_search caches its
-            # top result as a side effect, which would pollute the cache for a track the DJ is
-            # only browsing candidates for and hasn't chosen yet.
-            candidates = await asyncio.to_thread(
-                search_candidates, ctx.config, artist, title, ctx.blacklist, ctx.youtube_client
-            )
+        candidates = await niconico.combined(yt, nico)
     except SearchUnavailable as exc:
         ctx.state.last_youtube_error = str(exc)
         await ctx.state.broadcast_state()
@@ -570,7 +604,7 @@ async def api_mapping_search(body: MappingSearchRequest, request: Request):
             "title": c.title,
             "channel": c.channel,
             "score": round(c.score, 1),
-            "embeddable": c.embeddable,
+            "embeddable": False if ctx.youtube_client.output_rejected(c.video_id) else c.embeddable,
             "thumbnail": c.thumbnail,
             "duration": c.duration,
             "views": c.views,
@@ -580,10 +614,55 @@ async def api_mapping_search(body: MappingSearchRequest, request: Request):
     ]
 
 
+def _check_video_id(ctx, video_id: str) -> None:
+    if not _YT_ID_RE.fullmatch(video_id) and niconico.extract(video_id) != video_id:
+        raise HTTPException(400, "YouTube・ニコニコのURLまたは動画IDを認識できません")
+    if ctx.youtube_client.output_rejected(video_id):
+        raise HTTPException(422, "この動画は直近のOutputで再生できませんでした。別の動画を選んでください。")
+
+
+class PreviewRequest(BaseModel):
+    video: str
+
+
+@router.post("/api/mapping/preview")
+async def api_mapping_preview(body: PreviewRequest, request: Request):
+    video_id = _extract_video_id(body.video) or ""
+    _check_video_id(request.app.state.ctx, video_id)
+    return {"video_id": video_id}
+
+
+async def _validate_selection(ctx, video_id: str, checked_id: str | None) -> None:
+    """Browser playback is checked in the admin player. Older API callers
+    without a player still have to pass a server-side metadata check."""
+    if checked_id is not None and checked_id != video_id:
+        raise HTTPException(409, "確認した動画と登録対象が異なります。確認し直してください。")
+    if video_id.startswith("nico:"):
+        _check_video_id(ctx, video_id)
+        if checked_id != video_id:
+            raise HTTPException(409, "ニコニコのテスト再生を完了してください。")
+        return
+    client = ctx.youtube_client
+    if client.available:
+        try:
+            records = await asyncio.to_thread(client.verify, [video_id])
+        except YoutubeApiError as exc:
+            if checked_id == video_id:
+                _check_video_id(ctx, video_id)
+                return
+            raise HTTPException(503, "再生可否を確認できません。管理画面を更新して再試行してください。") from exc
+        if not is_playable(records.get(video_id) or {}):
+            raise HTTPException(422, "非公開・削除済み・埋め込み制限などで再生できません。")
+    elif checked_id is None:
+        raise HTTPException(409, "管理画面を更新し、再生確認後に登録してください。")
+    _check_video_id(ctx, video_id)
+
+
 class AddMappingRequest(BaseModel):
+    playback_checked_id: str | None = None
     artist: str
     title: str
-    type: str  # "local" | "youtube"
+    type: str  # "local" | "youtube" | "niconico"
     path: str | None = None  # local: videos/ からの相対パス
     video: str | None = None  # youtube: URLまたは動画ID
 
@@ -603,13 +682,15 @@ async def api_add_mapping(body: AddMappingRequest, request: Request):
         if directory not in full_path.parents or not full_path.exists():
             raise HTTPException(404, "ローカル動画が見つかりません")
         entry = {"type": "local", "path": body.path, "artist": artist, "title": title}
-    elif body.type == "youtube":
+    elif body.type in ("youtube", "niconico"):
         video_id = _extract_video_id(body.video or "")
         if not video_id:
-            raise HTTPException(400, "YouTubeのURLまたは動画IDを認識できません")
-        entry = {"type": "youtube", "video_id": video_id, "artist": artist, "title": title}
+            raise HTTPException(400, "YouTube・ニコニコのURLまたは動画IDを認識できません")
+        _check_video_id(ctx, video_id)
+        await _validate_selection(ctx, video_id, body.playback_checked_id)
+        entry = {"type": "niconico" if video_id.startswith("nico:") else "youtube", "video_id": video_id, "artist": artist, "title": title}
     else:
-        raise HTTPException(400, "type は local か youtube を指定してください")
+        raise HTTPException(400, "type は local / youtube / niconico を指定してください")
 
     ctx.mapping.set(artist, title, entry)
     key = track_key(artist, title)

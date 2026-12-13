@@ -71,6 +71,7 @@ class DeckState:
                     "channel": candidate.channel,
                     "score": round(candidate.score, 1),
                     "thumbnail": candidate.thumbnail,
+                    "embeddable": candidate.embeddable,
                 }
                 for candidate in self.candidates
             ],
@@ -144,6 +145,7 @@ class DeckStateManager:
         generation = deck.generation
 
         log.info("Deck%d Track Loaded: %s - %s", deck_num, artist, title)
+        await self._follow_silence(deck_num, False)
         self._state.decks = self.snapshot()
         await self._state.broadcast_state()
 
@@ -165,6 +167,7 @@ class DeckStateManager:
         deck.source, deck.candidates, deck.ready = None, [], False
         if self._master_deck != deck_num:
             deck.playing, deck.play_state, deck.position = False, "STOPPED", None
+        await self._follow_silence(deck_num, deck.playing)
         self._state.decks = self.snapshot()
         await self._state.broadcast_state()
 
@@ -302,6 +305,40 @@ class DeckStateManager:
             log.info("Deck%d became master while resolving — switching now", deck_num)
             await self._switch_to(deck.key, source, deck.candidates, latency_start=None)
 
+    async def nico_failed(self, video_id: str) -> None:
+        """Replace only layers still using the failed embed, including a hidden deck."""
+        state = self._state
+        current = state.current_source
+        replacement = None
+        changed = False
+        for key, (source, _) in list(self._identity_prepared.items()):
+            if source.video_id == video_id:
+                self._identity_prepared.pop(key)
+        for deck in self._decks.values():
+            if not deck.source or deck.source.video_id != video_id:
+                continue
+            for c in deck.candidates:
+                if c.video_id == video_id:
+                    c.embeddable = False
+            new = self._resolver.after_nico_error(deck.artist, deck.title, deck.candidates)
+            if current is deck.source:
+                replacement = new
+            deck.source = new
+            changed = True
+        if changed:
+            state.decks = self.snapshot()
+        if current and current.video_id == video_id:
+            track = state.current_track
+            if replacement is None:
+                replacement = self._resolver.after_nico_error(
+                    track.artist if track else "", track.title if track else "", state.candidates)
+            state.current_source = replacement
+            await state.broadcast({"type": "play", "source": _source_payload(replacement),
+                                   "crossfade_ms": self._config.video.crossfade_ms})
+            changed = True
+        if changed:
+            await state.broadcast_state()
+
     async def reresolve_key(self, key: str) -> tuple[bool, bool]:
         """Re-run the resolve chain for whichever deck currently holds `key`. Used by the admin
         pre-mapping API: on_deck_track dedupes identical re-loads, so without this a mapping
@@ -315,6 +352,7 @@ class DeckStateManager:
         identity comes from History rather than deck link — nothing here changes
         the picture, and pressing 登録 has to change it.
         """
+        self._identity_prepared.pop(key, None)
         found = False
         switching = False
         for deck_num, deck in self._decks.items():
@@ -337,12 +375,22 @@ class DeckStateManager:
         self, deck_num: int, playing: bool, position: float | None = None
     ) -> None:
         deck = self._decks.setdefault(deck_num, DeckState())
+        was_playing = deck.playing
         deck.playing = playing
         deck.play_state = "PLAYING" if playing else ("CUED" if deck.key else "STOPPED")
         if position is not None:
             deck.position = position
         if not playing and deck_num == self._ghost_deck:
             await self._release_ghost("the deck stopped")
+        if (
+            playing and not was_playing and position is not None
+            and 0 <= position <= 1.0 and deck.key
+            and (self._master_deck == deck_num or self._idle_showing or self._master_deck is None)
+        ):
+            await self._state.broadcast({
+                "type": "restart", "key": deck.key,
+                "source": _source_payload(deck.source) if deck.source else None,
+            })
         await self._follow_silence(deck_num, playing)
         self._state.decks = self.snapshot()
         await self._state.broadcast_state()
@@ -368,7 +416,8 @@ class DeckStateManager:
             return
         if any(deck.playing for deck in self._decks.values()):
             return
-        self._cancel_idle()
+        if self._idle_showing or (self._idle_task is not None and not self._idle_task.done()):
+            return
         self._idle_task = asyncio.create_task(self._go_idle_after_grace())
         self._bg_tasks.add(self._idle_task)
         self._idle_task.add_done_callback(self._bg_tasks.discard)
@@ -386,16 +435,18 @@ class DeckStateManager:
         if any(deck.playing for deck in self._decks.values()) or self._idle_showing:
             return
         self._idle_showing = True
+        self._pending_master_key = None
         await self._release_ghost("everything stopped")
         log.info("Nothing is playing — returning to the fallback")
         await self._switch_to(IDLE_KEY, self._resolver.fallback_source(), [], None)
 
     async def _leave_idle(self, deck_num: int) -> None:
         """Music again. Put the playing deck's video back up."""
-        self._idle_showing = False
-        deck = self._decks.get(self._master_deck) or self._decks.get(deck_num)
+        deck = self._decks.get(self._master_deck)
+        if deck is None or not deck.playing:
+            deck = self._decks.get(deck_num)
         if deck is None or not deck.ready or deck.source is None:
-            # Nothing prepared to show yet; the next MASTER change will do it.
+            self._pending_master_key = deck.key if deck is not None else None
             return
         log.info("Playing again — restoring Deck%s's video", self._master_deck or deck_num)
         await self._switch_to(deck.key, deck.source, deck.candidates, None)
@@ -507,10 +558,17 @@ class DeckStateManager:
     ) -> None:
         self._pending_master_key = None
         if key != IDLE_KEY:
+            if self._idle_showing and not any(deck.playing for deck in self._decks.values()):
+                # A cued MASTER or a late resolver result is not a PLAY event.
+                # Keep the fallback until music actually resumes.
+                return
             # Any real switch means the screen is no longer parked on the idle
             # fallback, however it got back there.
             self._idle_showing = False
-            self._cancel_idle()
+            if any(deck.playing for deck in self._decks.values()):
+                self._cancel_idle()
+            else:
+                await self._follow_silence(self._master_deck or 0, False)
         self._state.current_source = source
         self._state.candidates = candidates
         self._state.status = "ready"

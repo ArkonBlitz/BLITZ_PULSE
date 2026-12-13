@@ -32,7 +32,8 @@ if str(_ROOT) not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bridge.providers.direct_memory import DirectMemoryProvider  # noqa: E402
+from bridge.windows_process import running_version
+from bridge.providers.direct_memory import DirectMemoryProvider, NEW_DECK_CONFIRMATIONS  # noqa: E402
 from observe_master_state import _beep, _prompt, _write  # noqa: E402
 
 RATE_TOLERANCE = 0.25
@@ -40,6 +41,11 @@ STOPPED_EPSILON = 0.05
 
 
 def _sample(provider: DirectMemoryProvider, seconds: float, interval: float = 0.1) -> list:
+    # The production loop polls continuously. During interactive prompts we
+    # pause it, so give a new deck its normal confirmation polls before timing.
+    for _ in range(NEW_DECK_CONFIRMATIONS):
+        provider._poll()
+        time.sleep(interval)
     readings = []
     started = time.monotonic()
     while time.monotonic() - started < seconds:
@@ -51,7 +57,13 @@ def _sample(provider: DirectMemoryProvider, seconds: float, interval: float = 0.
 
 def _describe(readings: list) -> dict:
     """Shape only: elapsed time, advance, and the block. Never a raw position."""
-    usable = [(at, value) for at, value in readings if value is not None]
+    usable = []
+    for at, reading in readings:
+        if reading is None:
+            continue
+        master, positions = reading
+        if master is not None and master in positions:
+            usable.append((at, (master, positions[master])))
     if len(usable) < 2:
         return {"samples": len(readings), "usable": len(usable), "resolved": False}
     first_at, (first_master, first_position) = usable[0]
@@ -61,7 +73,9 @@ def _describe(readings: list) -> dict:
     return {
         "samples": len(readings),
         "usable": len(usable),
-        "resolved": True,
+        "resolved": len(usable) == len(readings) and all(
+            master == first_master for _, (master, _) in usable
+        ),
         "elapsed_seconds": round(elapsed, 3),
         "advance_seconds": round(advance, 3),
         "rate": round(advance / elapsed, 3) if elapsed > 0 else None,
@@ -75,6 +89,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layout", type=Path)
+    parser.add_argument("--test-version", choices=["7.3.0"],
+                        help="Trial only, test the earlier discovery rule without publishing events")
     parser.add_argument("--countdown", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4.0)
     args = parser.parse_args()
@@ -82,12 +98,20 @@ def main() -> int:
     layout_path = args.layout or (_ROOT / "bridge" / "layouts" / "7.2.18.json")
     layout = json.loads(layout_path.read_text(encoding="utf-8"))
 
+    target = args.test_version or layout["rekordbox_version"]
+    if running_version() != target:
+        parser.error(f"rekordbox {target} を起動してください。")
+    if args.test_version:
+        # Only the historical hypothesis is being tested. No layout file is created.
+        layout = {"validated": False, "rekordbox_version": target,
+                  "discovery": layout["discovery"], "runtime": layout["runtime"]}
+
     class _NullSink:
         async def observe_provider_packet(self, *a, **k): ...
         async def observe_master_position(self, *a, **k): ...
         async def set_provider_connected(self, *a, **k): ...
 
-    provider = DirectMemoryProvider(_NullSink(), rekordbox_version="7.2.18", root=_ROOT)
+    provider = DirectMemoryProvider(_NullSink(), rekordbox_version=target, root=_ROOT)
     # The flag is what this run exists to justify, so the layout is applied
     # directly rather than through the gate that reads it.
     provider._layout = layout
@@ -96,7 +120,8 @@ def main() -> int:
         "mode": "READ_ONLY_CLEAN_ROOM_OBSERVATION",
         "status": "discovering",
         "question": "does the published master position behave correctly",
-        "layout": str(layout_path),
+        "target_version": target,
+        "rule_source": layout_path.name,
         "layout_validated_flag": layout.get("validated"),
     }
     _write(args.output, report)
@@ -131,11 +156,13 @@ def main() -> int:
     )
     playing = _describe(_sample(provider, args.seconds))
     report["playing"] = playing
+    _write(args.output, report)
     print(f"  再生中: {playing}", flush=True)
 
     _prompt("【停止してください】再生を止めて、そのまま維持してください", args.countdown)
     stopped = _describe(_sample(provider, args.seconds))
     report["stopped"] = stopped
+    _write(args.output, report)
     print(f"  停止中: {stopped}", flush=True)
 
     _prompt(
@@ -152,6 +179,7 @@ def main() -> int:
             and playing.get("rate") is not None
             and abs(playing["rate"] - 1.0) <= RATE_TOLERANCE
         ),
+        "same_master_before_switch": playing.get("master_block") == stopped.get("master_block"),
         "stopped_holds_still": bool(
             stopped.get("resolved")
             and abs(stopped.get("advance_seconds") or 0.0) <= STOPPED_EPSILON
@@ -164,7 +192,7 @@ def main() -> int:
     }
     report["checks"] = checks
     report["all_checks_passed"] = all(checks.values())
-    report["status"] = "complete_verified" if report["all_checks_passed"] else "complete_failed"
+    report["status"] = "trial_passed" if report["all_checks_passed"] else "complete_failed"
     _write(args.output, report)
 
     print("", flush=True)
@@ -174,8 +202,9 @@ def main() -> int:
         "検証結果: " + ("合格" if report["all_checks_passed"] else "不合格"),
         flush=True,
     )
+    provider._close_process()
     _beep(1300, 500)
-    return 0
+    return 0 if report["all_checks_passed"] else 1
 
 
 if __name__ == "__main__":

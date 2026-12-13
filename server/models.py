@@ -14,7 +14,7 @@ class VideoSource:
     server/web static mounts and played through a plain <video> element.
     """
 
-    kind: str  # 'local' | 'youtube' | 'fallback'
+    kind: str  # 'local' | 'youtube' | 'niconico' | 'fallback'
     label: str  # human readable, for admin UI / logs
     play_url: str | None = None  # local/fallback: /media/... path
     video_id: str | None = None  # youtube: official video id
@@ -40,4 +40,6 @@ class Candidate:
 
     @property
     def url(self) -> str:
+        if self.video_id.startswith("nico:"):
+            return f"https://www.nicovideo.jp/watch/{self.video_id[5:]}"
         return f"https://www.youtube.com/watch?v={self.video_id}"

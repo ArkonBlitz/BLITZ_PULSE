@@ -61,6 +61,7 @@ def build_app(config: AppConfig) -> FastAPI:
         await state.broadcast(
             {
                 "type": "play",
+                "manual": action == "Manual fallback",
                 "source": {
                     "kind": source.kind,
                     "play_url": source.play_url,
@@ -88,6 +89,8 @@ def build_app(config: AppConfig) -> FastAPI:
             state.last_youtube_error = str(exc)
             source, candidates = resolver.fallback_source(), []
 
+        if state.current_track is not track:
+            return
         state.last_cache_result = resolver.last_lookup_source
         await apply_source(source, candidates, "auto")
 

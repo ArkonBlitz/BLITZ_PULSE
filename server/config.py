@@ -103,6 +103,7 @@ class BridgeConfig:
 
 @dataclass
 class YoutubeConfig:
+    niconico_enabled: bool = False
     enabled: bool = True
     # Deliberately manual by default. Automatic ranking was not predictable
     # enough for live use; a DJ-confirmed mapping is more valuable than a
@@ -117,15 +118,15 @@ class YoutubeConfig:
     # person who just typed the song name is expecting. "api" keeps the old
     # Data API path for anyone who has a key and prefers the ranked shortlist.
     search_backend: str = "scrape"
-    # How many results a hand-typed search offers. Ten is a screenful the DJ can
-    # scan while a track is still cueing.
-    manual_results: int = 10
-    max_results_per_query: int = 8
-    max_candidates: int = 5
+    # Verify a few extra hits before displaying up to twenty candidates.
+    manual_results: int = 20
+    max_results_per_query: int = 25
+    max_candidates: int = 20
+    region_code: str = "JP"
     auto_accept_score_threshold: float = 6.0
     minimum_search_interval_seconds: float = 30.0
     verification_ttl_days: int = 30
-    max_search_stages: int = 3
+    max_search_stages: int = 1
 
 
 @dataclass
@@ -173,7 +174,7 @@ class VideoConfig:
     # readable gives a track's length, and if any deck is still running there is
     # still music. Pausing the player instead is not an option — a paused
     # YouTube embed draws its play button, which is the thing this must not do.
-    idle_fallback_seconds: float = 6.0
+    idle_fallback_seconds: float = 1.0
 
     # How far to blow a YouTube embed up beyond its frame, as a percentage.
     #
@@ -307,11 +308,19 @@ def persist_scalar(block: str, key: str, value, path: Path | None = None) -> boo
             continue
         m = re.match(rf"^(\s+){re.escape(key)}:\s*[^#]*?(\s*#.*)?$", stripped)
         if m:
-            rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, str) else value
+            rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (str, bool)) else value
             comment = m.group(2) or ""
             lines[i] = f"{m.group(1)}{key}: {rendered}{comment}\n"
             target.write_text("".join(lines), encoding="utf-8")
             return True
+    if block == "youtube" and key == "niconico_enabled":
+        for i, line in enumerate(lines):
+            if re.match(r"^youtube:\s*(#.*)?$", line):
+                indent = next((re.match(r"^ +", s)[0] for s in lines[i+1:]
+                               if re.match(r"^ +\w", s)), "  ")
+                lines.insert(i+1, f"{indent}{key}: {json.dumps(value)}\n")
+                target.write_text("".join(lines), encoding="utf-8")
+                return True
     return False
 
 

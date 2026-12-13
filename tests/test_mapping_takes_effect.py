@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class _Config:
     class video:
         crossfade_ms = 250
+        idle_fallback_seconds = 0
 
 
 class _State:

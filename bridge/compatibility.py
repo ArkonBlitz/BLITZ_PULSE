@@ -95,7 +95,7 @@ def find_installed_versions(program_files: Path | None = None) -> tuple[str, ...
     root = base / "rekordbox"
     versions: set[str] = set()
     try:
-        children = root.iterdir()
+        children = list(root.iterdir())
     except OSError:
         return ()
     for child in children:
@@ -113,6 +113,8 @@ def inspect_compatibility(
     expected_version: str | None,
     installed_versions: tuple[str, ...] | None = None,
     deck_link: bool | None = None,
+    active_version: str | None = None,
+    require_running: bool = False,
 ) -> CompatibilityReport:
     """Whether deck link can run here, and if not, which step is missing.
 
@@ -120,8 +122,12 @@ def inspect_compatibility(
     overrides the disk scan: the layout rules below hold on every platform and
     are worth testing there, even though only Windows can act on them.
     """
-    target = normalized_version(expected_version)
+    configured = normalized_version(expected_version)
+    active = normalized_version(active_version)
+    target = active or configured
     installed = installed_versions if installed_versions is not None else find_installed_versions()
+    if active and active not in installed:
+        installed = (active, *installed)
     definition = root / "bridge" / "layouts" / f"{target}.json" if target else None
     validated = False
     if definition and definition.is_file():
@@ -151,6 +157,12 @@ def inspect_compatibility(
                      "曲をロードした瞬間に映像を切り替えるモードで動作します。"),
             **common,
         )
+    if require_running and not active:
+        return CompatibilityReport(
+            state="WAITING_FOR_REKORDBOX", ready=False,
+            message="起動中のrekordboxのバージョンを確認できません。MASTER連動を保留しています。",
+            **common,
+        )
     if not target:
         return CompatibilityReport(
             state="NOT_CONFIGURED", ready=False,
@@ -161,11 +173,21 @@ def inspect_compatibility(
             state="TARGET_NOT_INSTALLED", ready=False,
             message=f"rekordbox {target}のインストールを確認できません。", **common
         )
+    # The original shipped config persists in portable users' data directories.
+    # Let that default follow the new release only with its own verified layout.
+    upgrade = configured == "7.2.18" and active == "7.3.0"
+    if validated and active and active != configured and not upgrade:
+        return CompatibilityReport(
+            state="VERSION_MISMATCH", ready=False,
+            message=(f"起動中のrekordbox {active}はMASTER連動の設定対象外です。"
+                     "曲のロードを検知した時点で映像を切り替えます。"),
+            **common,
+        )
     if not validated:
         return CompatibilityReport(
             state="OBSERVATION_REQUIRED", ready=False,
-            message=(f"rekordbox {target}をクリーンルーム解析中です。"
-                     "検証済みの独自レイアウトが確定するまでHistory／音声認識で動作します。"),
+            message=(f"rekordbox {target}のMASTER連動は未検証です。"
+                     "曲のロードを検知した時点で映像を切り替えます。"),
             **common,
         )
     return CompatibilityReport(

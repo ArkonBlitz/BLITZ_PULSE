@@ -212,6 +212,47 @@ class MixTests(unittest.IsolatedAsyncioTestCase):
         finally:
             manager._config.video.idle_fallback_seconds = 0.05
 
+    async def test_loading_without_play_event_still_returns_to_fallback(self):
+        manager, state = self._manager()
+        await manager.on_deck_track(1, "artist", "cued")
+        await asyncio.sleep(0.15)
+        self.assertEqual(state.of_type("switch")[-1]["key"], IDLE_KEY)
+        await manager.on_master_track("artist", "cued", deck_num=1)
+        self.assertEqual(state.of_type("switch")[-1]["key"], IDLE_KEY)
+
+    async def test_repeated_stops_do_not_extend_idle_deadline(self):
+        manager, state = self._manager()
+        await manager.on_play_state(1, False)
+        timer = manager._idle_task
+        await manager.on_play_state(2, False)
+        self.assertIs(manager._idle_task, timer)
+        await asyncio.sleep(0.15)
+        self.assertEqual(state.of_type("switch")[-1]["key"], IDLE_KEY)
+
+    async def test_resuming_another_deck_does_not_restore_stopped_master_video(self):
+        manager, state = self._manager()
+        await manager.on_master_track("artist", "first", deck_num=1)
+        await asyncio.sleep(0.15)
+        await manager.on_play_state(2, True, 20.0)
+        self.assertEqual(state.of_type("switch")[-1]["key"], manager._decks[2].key)
+
+    async def test_play_from_beginning_restarts_once_but_middle_resume_does_not(self):
+        manager, state = self._manager()
+        await manager.on_master_track("artist", "first", deck_num=1)
+        await manager.on_play_state(1, True, 0.12)
+        await manager.on_play_state(1, True, 0.18)
+        self.assertEqual(len(state.of_type("restart")), 1)
+        await manager.on_play_state(1, False)
+        await manager.on_play_state(1, True, 30.0)
+        self.assertEqual(len(state.of_type("restart")), 1)
+
+    async def test_cued_partner_does_not_restart_the_master_video(self):
+        manager, state = self._manager()
+        await manager.on_master_track("artist", "first", deck_num=1)
+        await manager.on_play_state(1, True, 30.0)
+        await manager.on_play_state(2, True, 0.1)
+        self.assertEqual(state.of_type("restart"), [])
+
 
 class ClientTests(unittest.TestCase):
     def _script(self) -> str:
@@ -248,7 +289,7 @@ class ClientTests(unittest.TestCase):
 
     def test_turning_the_trace_off_restores_the_old_teardown(self):
         script = self._script()
-        self.assertIn("if (ghostOpacity > 0) {", script)
+        self.assertIn('if (ghostOpacity > 0 && key !== "__idle__") {', script)
         self.assertIn("setTimeout(() => destroyEntry(oldKey), fade + 300);", script)
 
 

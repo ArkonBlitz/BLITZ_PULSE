@@ -41,7 +41,7 @@ bridge:
   # 入れ替わるのは表示ラベルだけで、映像がどのデッキに追従するかは変わりません。
   swap_decks: false
   memory_fallback_enabled: false  # 旧設定との互換用。新Providerでは使用しない
-  # クリーンルーム観測・検証対象のrekordboxバージョン。
+  # 既定値のままで起動中の7.2.18または7.3.0の検証済み定義を選択。
   expected_rekordbox_version: "7.2.18"
 
 rekordbox:
@@ -73,17 +73,19 @@ track_detection:
 
 youtube:
   enabled: true
-  auto_search_enabled: false             # false: 管理画面で検索した時だけ通信する
-  search_backend: scrape                # scrape: APIキー不要・上限なし（既定）/ api: Data API v3
-  manual_results: 10                    # 管理画面の手動検索で並べる件数
+  niconico_enabled: false              # ニコニコも自動検索する（単独でも利用可）
+  auto_search_enabled: false             # 未登録曲を自動検索・自動選択する場合はtrue
+  search_backend: scrape                # 手動検索用。自動検索はData API v3を使用
+  manual_results: 20                    # 管理画面の手動検索で並べる件数
   api_key_env: YOUTUBE_API_KEY          # .env / 環境変数名（キー自体はここに書かない）
-                                        # search_backend: api のときだけ必要
-  max_results_per_query: 8
-  max_candidates: 5
+                                        # 自動検索または手動のapi検索に必要
+  max_results_per_query: 25
+  max_candidates: 20
+  region_code: JP                       # 再生する国の2文字コード
   auto_accept_score_threshold: 6
   minimum_search_interval_seconds: 30   # search.list 連発防止のクールダウン
   verification_ttl_days: 30             # このTTLを超えたキャッシュ済みIDは裏で再検証する
-  max_search_stages: 3                  # quota節約のため段階検索を打ち切る最大ステージ数
+  max_search_stages: 1                  # quota節約のため段階検索を打ち切る最大ステージ数
 
 local_video:
   directory: ./videos
@@ -114,7 +116,7 @@ video:
   # 全デッキが停止してから、映像をfallbackに戻すまでの猶予秒数。0 で無効。
   # 曲が終わって止まったときに映像がループし続ける事故を防ぐ。
   # 短いポーズやキュー操作はこの猶予内なので影響しない。
-  idle_fallback_seconds: 6
+  idle_fallback_seconds: 1
   # YouTubeのタイトル表示等を枠外に追い出すための拡大率（%）。0で無効。
   # YouTube側のタイトル/ブランディング表示はプレイヤーの設定では消せない
   # （controls:0はバーだけ、modestbrandingは2023年に廃止、cue中/一時停止中の

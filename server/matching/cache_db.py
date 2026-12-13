@@ -81,7 +81,7 @@ class CacheDB:
         manual_override: bool = False,
     ) -> None:
         await self._upsert(
-            artist, title, source_type="youtube",
+            artist, title, source_type="niconico" if video_id.startswith("nico:") else "youtube",
             youtube_video_id=video_id, youtube_title=yt_title,
             youtube_channel_id=channel_id, youtube_channel_name=channel_name,
             youtube_embeddable=embeddable, verified_now=True,
