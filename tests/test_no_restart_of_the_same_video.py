@@ -98,7 +98,7 @@ class TheClientComparesTheFilmNotTheName(unittest.TestCase):
 
     def test_the_script_url_carries_a_fresh_version(self):
         html = (ROOT / "server" / "web" / "static" / "output.html").read_text(encoding="utf-8")
-        self.assertIn("output.js?v=20261213-3", html)
+        self.assertIn("output.js?v=20261214-4", html)
 
 
 class TheServerStopsTheLatePathAtAll(unittest.TestCase):

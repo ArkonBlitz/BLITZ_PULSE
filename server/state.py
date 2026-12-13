@@ -33,7 +33,9 @@ class AppState:
     decks: dict = field(default_factory=dict)  # per-deck preload state, see DeckStateManager
     # A loaded track whose deck could not be worked out. Its video is prepared
     # anyway; MASTER selecting a deck that holds nothing is what claims it.
+    flx4_swapped: bool = False
     prepared_track: dict | None = None
+    unassigned_tracks: list[dict] = field(default_factory=list)
     # Deck link takes about half a minute to find the decks at startup. Until it
     # has, the pages say so rather than looking broken.
     deck_link_expected: bool = False
@@ -105,7 +107,9 @@ class AppState:
             "last_detection_latency_ms": self.last_detection_latency_ms,
             "last_switch_latency_ms": self.last_switch_latency_ms,
             "decks": self.decks,
+            "flx4_swapped": self.flx4_swapped,
             "prepared_track": self.prepared_track,
+            "unassigned_tracks": self.unassigned_tracks,
             "deck_link_expected": self.deck_link_expected,
             "deck_link_ready": self.deck_link_ready,
             "deck_link_detected_count": self.deck_link_detected_count,

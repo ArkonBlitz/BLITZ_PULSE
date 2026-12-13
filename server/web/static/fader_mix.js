@@ -1,8 +1,8 @@
 /* The lower video stays opaque. Only the upper video needs an alpha,
    otherwise a 50/50 mix would leak black through both layers. */
-function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots = ["1", "2"] }) {
+function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots = null }) {
   let state = null, levels = null, standby = null, manual = false;
-  let lastRight = 0;
+  let lastRight = 0, override = null;
   const idleKey = "mix:idle";
   const keyFor = source => "mix:" + sourceId(source);
 
@@ -46,11 +46,13 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
 
   function render() {
     if (!state || state.status === "stopped") return;
-    const decks = slots.map(n => state.decks?.[n]);
+    // Explicit URL pairs stay pinned. The plain FLX4 URL follows the live control.
+    const order = slots || (state.flx4_swapped ? ["2","1"] : ["1","2"]);
+    const decks = order.map(n => state.decks?.[n]);
     const ready = levels && state.link_connected && state.provider === "direct_memory";
     const playing = decks.map(d => !!(d?.playing && d.ready && d.preload_source));
     const down = levels && levels.every(v => v <= 1);
-    const mix = ready && playing.some(Boolean);
+    const mix = !override && ready && playing.some(Boolean);
     const idle = manual || down || (mix && !playing.some((on, i) => on && levels[i] > 1));
     const keep = new Set();
     for (const entry of prepared.values()) entry.wanted = false;
@@ -64,7 +66,8 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
     const pair = decks.map((d, i) => d?.ready && d.preload_source
       ? get(d.preload_source, playing[i] && !!ready) : null);
     const backup = standby && get(standby, true, idleKey);
-    const base = !mix && state.source && get(state.source, true);
+    const baseSource = override || state.source;
+    const base = !mix && baseSource && get(baseSource, true);
     const weights = pair.map((entry, i) =>
       mix && playing[i] && entry?.running && levels[i] > 1 ? levels[i] : 0);
     const total = weights[0] + weights[1];
@@ -105,6 +108,7 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
   return function handle(msg) {
     if (msg.type === "stop" || (msg.type === "state" && msg.status === "stopped")) {
       state = null;
+      override = null;
       manual = false;
       for (const [key, entry] of prepared) {
         entry.wanted = false;
@@ -118,9 +122,14 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
       standby = msg.source;
     }
     else if (msg.type === "faders") {
-      levels = msg.status === "connected" && msg.levels.every(Number.isFinite) ? msg.levels : null;
+      const next = msg.status === "connected" && msg.levels.every(Number.isFinite) ? msg.levels : null;
+      if (levels && next && next.some((v,i) => v !== levels[i])) override = null;
+      levels = next;
     } else if (msg.type === "play" && msg.manual) manual = true;
-    else if (msg.type === "switch") manual = false;
+    else if (msg.type === "switch") {
+      manual = false;
+      override = msg.manual_output ? msg.source : null;
+    }
     else if (msg.type === "enable") {
       manual = false;
       for (const [key, entry] of prepared) {

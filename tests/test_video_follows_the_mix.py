@@ -49,6 +49,7 @@ class _Config:
 
 class _State:
     def __init__(self):
+        self.unassigned_tracks = []
         self.decks = {}
         self.current_source = None
         self.candidates = []
@@ -228,6 +229,36 @@ class MixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(manager._idle_task, timer)
         await asyncio.sleep(0.15)
         self.assertEqual(state.of_type("switch")[-1]["key"], IDLE_KEY)
+
+    async def test_split_play_after_idle_mapping_only_replaces_fallback(self):
+        for fallback in (True, False):
+            manager, state = self._manager()
+            await manager.on_master_track("artist", "first", deck_num=1)
+            await asyncio.sleep(0.12)
+            if fallback:
+                manager._decks[2].source = manager._resolver.fallback_source()
+            await manager.reresolve_key(manager._decks[1].key, registered=True)
+            await asyncio.gather(*list(manager._bg_tasks))
+            self.assertTrue(manager._idle_showing)
+            await manager.on_play_state(2, True, 0.06)
+            self.assertEqual(state.of_type("switch")[-1]["key"],
+                             manager._decks[1 if fallback else 2].key)
+            self.assertNotEqual(state.current_source.kind, "fallback")
+            self.assertIsNone(manager._idle_mapping)
+
+    async def test_show_ready_deck_rejects_stale_or_fallback_and_keeps_master(self):
+        manager, state = self._manager()
+        await manager.on_master_track("artist", "first", deck_num=1)
+        await asyncio.sleep(0.12)
+        self.assertFalse(await manager.show_ready_deck(1, "stale"))
+        manager._decks[1].source = manager._resolver.fallback_source()
+        self.assertFalse(await manager.show_ready_deck(1, manager._decks[1].key))
+        self.assertTrue(await manager.show_ready_deck(2, manager._decks[2].key))
+        self.assertEqual(state.current_source.label, "second")
+        self.assertEqual(state.current_track.title, "second")
+        self.assertEqual(manager._master_deck, 1)
+        await asyncio.sleep(0.12)
+        self.assertTrue(manager._idle_showing)
 
     async def test_resuming_another_deck_does_not_restore_stopped_master_video(self):
         manager, state = self._manager()

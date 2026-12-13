@@ -1,3 +1,6 @@
+BLITZ_PULSE.exe が入っている方は Readme_Portable.txt を開いてください。
+以下はソースコードから起動する場合の手順です。
+
 BLITZ PULSE for Windows 1.0.0
 rekordbox 7.2.18 / 7.3.0 MASTER連動対応
 ========================================

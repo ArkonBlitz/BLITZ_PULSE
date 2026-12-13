@@ -28,6 +28,7 @@ class _Config:
 
 class _State:
     def __init__(self):
+        self.unassigned_tracks = []
         self.decks = {}
         self.current_source = None
         self.candidates = []

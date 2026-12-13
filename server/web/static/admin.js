@@ -172,6 +172,13 @@
       const res = await fetch("/api/mappings");
       const items = await res.json();
       document.getElementById("mapping-count").textContent = items.length;
+      if (applePanel.open && collection.length) {
+        const mapped = new Set(items.map(m => m.key));
+        for (const track of collection) {
+          if (track.key) track.mapped = mapped.has(track.key);
+        }
+        filterCollection();
+      }
       const list = document.getElementById("mappings");
       list.innerHTML = "";
       for (const m of items) {
@@ -227,7 +234,9 @@
     loadMappings();
   };
 
+  let searchVersion = 0;
   window.searchMappingCandidates = async () => {
+    const version = ++searchVersion;
     const artist = document.getElementById("premap-artist").value.trim();
     const title = document.getElementById("premap-title").value.trim();
     const query = document.getElementById("premap-query").value.trim();
@@ -239,12 +248,15 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ artist, title, query, provider: document.getElementById("search-provider").value }),
     }).catch(() => null);
+    if (version !== searchVersion) return;
     if (!res || !res.ok) {
       const detail = res ? (await res.json().catch(() => ({}))).detail : null;
+      if (version !== searchVersion) return;
       list.innerHTML = `<li style="color:var(--red);">${escapeHtml(detail || "検索に失敗しました")}</li>`;
       return;
     }
     const items = await res.json();
+    if (version !== searchVersion) return;
     // What the server searched for, computed the same way it does, so the
     // "nothing found" message can name it without the reply having to carry it.
     const asked = query || [artist, title].filter(Boolean).join(" ");
@@ -352,12 +364,139 @@
   };
 
   function fillPremap(artist, title) {
+    ++searchVersion;
+    document.getElementById("premap-candidates").replaceChildren();
     document.getElementById("premap-artist").value = artist || "";
     document.getElementById("premap-title").value = title || "";
     // A leftover free-text query would silently win over the track just sent
     // here, and search for the previous song instead.
     document.getElementById("premap-query").value = "";
   }
+
+  const applePanel = document.getElementById("apple-collection");
+  const appleTracks = document.getElementById("apple-tracks");
+  const appleFilter = document.getElementById("apple-filter");
+  const appleStatus = document.getElementById("apple-status");
+  const appleRefresh = document.getElementById("apple-refresh");
+  const appleUse = document.getElementById("apple-use");
+  const appleSearch = document.getElementById("apple-search");
+  const appleSlots = document.querySelectorAll("[data-apple-slot]");
+  let collection = [];
+  async function placeNamed(track, slot, fromCollection = false) {
+    if (!track) return;
+    try {
+      const res = await fetch(`/api/decks/place_named/${deckSlots[slot]}`, {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({key:track.key, collection:fromCollection})
+      });
+      if (!res.ok) throw new Error((await res.json()).detail);
+      if (fromCollection) document.getElementById("apple-placement").textContent =
+        `Deck ${slot} に「${track.title}」を割り当てました`;
+    } catch (error) {
+      alert(error.message || "Deckへの割り当てに失敗しました");
+    }
+  }
+  appleSlots.forEach(button => {
+    button.onclick = () => placeNamed(collection[appleTracks.value], button.dataset.appleSlot, true);
+  });
+  let hintSignature = "";
+  function renderUnassigned(state) {
+    const root = document.getElementById("detected-tracks");
+    const hints = state.unassigned_tracks || [];
+    const signature = JSON.stringify(hints);
+    if (signature === hintSignature) return;
+    hintSignature = signature;
+    root.hidden = !hints.length;
+    const expanded = new Set([...root.querySelectorAll("details[open]")].map(d => d.dataset.key));
+    root.replaceChildren();
+    hints.forEach(track => {
+      const card = document.createElement("div");
+      card.className = "deck";
+      const name = document.createElement("div");
+      name.className = "deck-track";
+      name.textContent = [track.artist, track.title].filter(Boolean).join(" — ");
+      const status = document.createElement("div");
+      status.className = "hint";
+      const origin = {apple_import:"Apple Music 追加", apple_access:"Apple Music 解析ファイル"}[track.source] || "曲を検出";
+      status.textContent = origin + " · Deck未確定 · " +
+        (track.ready ? track.label || "映像未選択" : "映像を準備中");
+      const row = document.createElement("div");
+      row.className = "btn-row";
+      for (const slot of ["1","2"]) {
+        const button = document.createElement("button");
+        button.textContent = `Deck ${slot}に割り当て`;
+        button.onclick = () => placeNamed(track, slot);
+        row.append(button);
+      }
+      const search = document.createElement("button");
+      search.textContent = "映像を検索";
+      search.onclick = () => showPremapSearch(track.artist, track.title);
+      row.append(search);
+      card.append(name, status, row);
+      if (track.candidates.length) {
+        const details = document.createElement("details");
+        details.dataset.key = track.key;
+        details.open = expanded.has(track.key);
+        const summary = document.createElement("summary");
+        summary.textContent = `映像候補（${track.candidates.length}件）`;
+        const list = document.createElement("ul");
+        track.candidates.forEach((c, i) => list.append(renderCandidate(c, i+1, track.artist, track.title, true)));
+        details.append(summary, list);
+        card.append(details);
+      }
+      root.append(card);
+    });
+  }
+  function filterCollection() {
+    const fold = s => s.normalize("NFKC").toLowerCase();
+    const terms = fold(appleFilter.value).trim().split(/\s+/);
+    const selection = appleTracks.value;
+    appleTracks.replaceChildren();
+    collection.forEach((track, i) => {
+      const name = [track.artist, track.title].filter(Boolean).join(" — ");
+      if (terms.every(term => fold(name).includes(term))) {
+        appleTracks.add(new Option((track.mapped ? "登録済み · " : "") + name, String(i)));
+      }
+    });
+    if (selection && [...appleTracks.options].some(o => o.value === selection)) appleTracks.value = selection;
+    appleUse.disabled = appleSearch.disabled = !appleTracks.options.length;
+    appleSlots.forEach(b => b.disabled = appleUse.disabled);
+    appleStatus.textContent = collection.length ? appleTracks.options.length + " / " + collection.length + " 曲"
+      : "Apple Music 曲がありません。rekordboxのコレクションに追加後、再読み込みしてください。";
+  }
+  async function loadCollection() {
+    if (appleRefresh.disabled) return;
+    appleRefresh.disabled = appleUse.disabled = appleSearch.disabled = true;
+    appleFilter.disabled = true;
+    appleSlots.forEach(b => b.disabled = true);
+    collection = [];
+    appleTracks.replaceChildren();
+    appleStatus.textContent = "コレクションを読み込み中…";
+    try {
+      const result = await fetch("/api/collection/apple-music", {cache:"no-store"});
+      const data = await result.json();
+      if (!result.ok || !Array.isArray(data)) throw new Error(data.detail);
+      collection = data;
+      filterCollection();
+    } catch {
+      appleStatus.textContent = "コレクションを読み込めません。rekordboxの設定を確認して再試行してください。";
+    } finally {
+      appleRefresh.disabled = appleFilter.disabled = false;
+    }
+  }
+  applePanel.ontoggle = () => { if (applePanel.open) loadCollection(); };
+  appleRefresh.onclick = loadCollection;
+  appleFilter.oninput = filterCollection;
+  function useAppleTrack(search) {
+    const track = collection[appleTracks.value];
+    if (!track) return;
+    fillPremap(track.artist, track.title);
+    document.getElementById("premap-local").value = "";
+    document.getElementById("premap-youtube").value = "";
+    if (search) window.searchMappingCandidates();
+  }
+  appleUse.onclick = () => useAppleTrack(false);
+  appleSearch.onclick = () => useAppleTrack(true);
 
   window.fillFromMaster = () => {
     if (!lastState || !lastState.track) { alert("マスターの曲がまだ検出されていません"); return; }
@@ -692,7 +831,8 @@
     const preparedPanel = document.getElementById("prepared");
     if (preparedPanel) {
       const prepared = state.prepared_track;
-      preparedPanel.hidden = !prepared;
+      preparedPanel.hidden = !prepared || (state.unassigned_tracks || []).some(
+        t => t.artist === prepared.artist && t.title === prepared.title);
       if (prepared) {
         document.getElementById("prepared-track").textContent =
           `${prepared.artist || "-"} - ${prepared.title || "-"}`;
@@ -701,7 +841,7 @@
         // in the browser looks like. Ask instead of guessing — one click beats
         // loading the track a second time to produce a position jump.
         const placeable = prepared.claimable === false;
-        document.getElementById("prepared-place").hidden = !placeable;
+        document.getElementById("prepared-place").hidden = false;
         document.getElementById("prepared-note").textContent = placeable
           ? "ロードは検出済みですが、どのDeckか判定できませんでした。Deckを選ぶかもう一度ロードしてください。"
           : "ロードは検出済みです。MASTERになったDeckへ紐づきます。";
@@ -734,14 +874,7 @@
         deckSearchStartedAt = null;
       }
     }
-    const panel = document.getElementById("deck-panel");
-    if (panel) {
-      // Dimmed and inert rather than hidden, so the layout does not jump when
-      // the decks arrive.
-      panel.style.opacity = discovering ? "0.4" : "";
-      panel.style.pointerEvents = discovering ? "none" : "";
-    }
-
+    renderUnassigned(state);
     const decks = state.decks || {};
     updateDeckSelectors(state);
     for (const n of ["1", "2"]) {
@@ -766,6 +899,16 @@
           ? "MASTERは認識済み・曲名の検出待ち"
           : "曲がロードされていません";
       }
+      const show = document.getElementById(`deck${n}-show`);
+      show.disabled = !d?.ready || !d.source_kind || d.source_kind === "fallback";
+      show.onclick = async () => {
+        const res = await fetch(`/api/decks/show/${key}`, {
+          method: "POST", headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({artist:d.artist, title:d.title})
+        }).catch(() => null);
+        if (!res?.ok) alert("出力できません。曲名と映像の準備状態を確認してください。");
+      };
+      if (d?.ready && d.source_kind === "fallback") videoEl.textContent = "映像未設定 · 待機映像";
       renderDeckCandidates(n, d);
     }
 
@@ -792,13 +935,26 @@
   function updateMixUrl() {
     const pair = deckSlots["1"] + "," + deckSlots["2"];
     const url = document.getElementById("mix-url");
-    const next = location.origin + "/output?mix=flx4" + (pair === "1,2" ? "" : "&decks=" + pair);
+    const swapped = !!lastState?.flx4_swapped;
+    const order = swapped ? ["2","1"] : ["1","2"];
+    document.getElementById("flx4-order").textContent =
+      `通常URL · 左＝内部Deck ${order[0]} / 右＝内部Deck ${order[1]}`;
+    const fixed = pair !== "1,2";
+    const next = location.origin + "/output?mix=flx4" + (fixed ? "&decks=" + pair : "");
     if (url.value !== next) url.value = next;
-    document.querySelector('label[for="flx4-left"]').textContent = "左 · Deck " + deckSlots["1"];
-    document.querySelector('label[for="flx4-right"]').textContent = "右 · Deck " + deckSlots["2"];
+    document.querySelector('label[for="flx4-left"]').textContent = "左 · Deck " + (fixed ? deckSlots["1"] : order[0]);
+    document.querySelector('label[for="flx4-right"]').textContent = "右 · Deck " + (fixed ? deckSlots["2"] : order[1]);
   }
 
   function initFaders() {
+    document.getElementById("flx4-swap").onclick = async () => {
+      if (!lastState) return;
+      const response = await fetch("/api/flx4/order", {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({swapped: !lastState.flx4_swapped})
+      }).catch(() => null);
+      if (!response?.ok) alert("FLX4の左右を変更できませんでした。");
+    };
     const url = document.getElementById("mix-url");
     updateMixUrl();
     const copy = document.getElementById("mix-copy");

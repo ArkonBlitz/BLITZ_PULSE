@@ -48,6 +48,11 @@ else:
     REGION_FILTERS: dict = {}
 
 
+class NamedTrack(BaseModel):
+    artist: str
+    title: str
+
+
 class DebugLoadRequest(BaseModel):
     artist: str = ""
     title: str
@@ -344,6 +349,14 @@ def build_bridge_app(config: AppConfig, *, mock: bool = False) -> FastAPI:
         if not cleared:
             raise HTTPException(404, "このDeckに消去できる曲表示はありません")
         return {"ok": True, "deck": deck}
+
+    @app.post("/api/decks/place_named/{deck}")
+    async def api_place_named(deck: int, body: NamedTrack):
+        try:
+            artist, title = await engine.place_named_track(deck, body.artist, body.title)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        return {"ok": True, "deck": deck, "artist": artist, "title": title}
 
     @app.post("/api/decks/place_waiting/{deck}")
     async def api_place_waiting_track(deck: int):

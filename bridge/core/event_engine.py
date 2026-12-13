@@ -737,11 +737,20 @@ class EventEngine:
         waiting = self._prepared_track
         if waiting is None:
             raise ValueError("Deck判定待ちの曲はありません")
-        artist, title = waiting
-        self._prepared_track = None
-        self._prepared_claimable = True
-        self._pending_identity = None
-        self._pending_identity_source = None
+        return await self.place_named_track(deck, *waiting)
+
+    async def place_named_track(self, deck: int, artist: str, title: str) -> tuple[str, str]:
+        """Explicit DJ choice, including a streaming track already loaded at startup."""
+        artist, title = artist.strip(), title.strip()
+        if deck not in self.decks or not title:
+            raise ValueError("Deckと曲名を確認してください")
+        key = track_key(artist, title)
+        if self._prepared_track and track_key(*self._prepared_track) == key:
+            self._prepared_track = None
+            self._prepared_claimable = True
+        if self._pending_identity and track_key(*self._pending_identity[:2]) == key:
+            self._pending_identity = None
+            self._pending_identity_source = None
         # A load placed by hand outranks a later History row, exactly as one
         # placed by a position reset does.
         self._deck_reset_at.pop(deck, None)

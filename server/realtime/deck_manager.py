@@ -125,6 +125,7 @@ class DeckStateManager:
         # is playing, and the timer that decides it.
         self._idle_showing = False
         self._idle_task: asyncio.Task | None = None
+        self._idle_mapping: tuple[str, float] | None = None
 
     def snapshot(self) -> dict:
         return {str(n): deck.snapshot() for n, deck in sorted(self._decks.items())}
@@ -137,6 +138,10 @@ class DeckStateManager:
         if key == deck.key:
             return  # same track re-loaded — don't re-resolve (spec: 曲ロード時の誤検知対策)
 
+        self._idle_mapping = None
+        self._state.unassigned_tracks = [
+            t for t in self._state.unassigned_tracks if t["key"] != key
+        ]
         deck.generation += 1
         deck.artist, deck.title, deck.album, deck.key = artist, title, album, key
         deck.playing, deck.play_state, deck.position = False, "CUED", None
@@ -161,6 +166,7 @@ class DeckStateManager:
 
     async def on_deck_track_cleared(self, deck_num: int) -> None:
         """Clear wrong identity while preserving this deck's transport state."""
+        self._idle_mapping = None
         deck = self._decks.setdefault(deck_num, DeckState())
         deck.generation += 1
         deck.artist = deck.title = deck.album = deck.key = ""
@@ -171,7 +177,7 @@ class DeckStateManager:
         self._state.decks = self.snapshot()
         await self._state.broadcast_state()
 
-    async def on_identity_track(self, artist: str, title: str, album: str = "") -> None:
+    async def on_identity_track(self, artist: str, title: str, album: str = "", *, source="load_identity") -> None:
         """Preload a detected track even when no Deck can own it yet.
 
         FileAccess fires at LOAD time.  Memory may discover the corresponding
@@ -180,15 +186,31 @@ class DeckStateManager:
         layer, never begin a network lookup.
         """
         key = track_key(artist, title)
-        if not key or key in self._identity_prepared or key in self._identity_tasks:
+        if not title or not key or any(deck.key == key for deck in self._decks.values()):
             return
-        if any(deck.key == key for deck in self._decks.values()):
+        hint = dict(key=key, artist=artist, title=title, source=source, ready=False, candidates=[])
+        self._state.unassigned_tracks = [hint] + [
+            t for t in self._state.unassigned_tracks if t["key"] != key
+        ][:3]
+        if key in self._identity_prepared:
+            self._update_hint(key, *self._identity_prepared[key])
+        if key in self._identity_prepared or key in self._identity_tasks:
+            await self._state.broadcast_state()
             return
-        track = TrackInfo(artist=artist, title=title, source="load_identity")
+        track = TrackInfo(artist=artist, title=title, source=source)
         task = asyncio.create_task(self._prepare_unassigned(key, track))
         self._identity_tasks[key] = task
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        await self._state.broadcast_state()
+
+    def _update_hint(self, key, source, candidates):
+        for hint in self._state.unassigned_tracks:
+            if hint["key"] == key:
+                hint.update(ready=True, label=source.label if source.kind != "fallback" else "",
+                            candidates=DeckState(candidates=candidates).snapshot()["candidates"])
+                return True
+        return False
 
     async def _prepare_unassigned(self, key: str, track: TrackInfo):
         log.info("Unassigned Track Preload Started: %s - %s", track.artist, track.title)
@@ -206,6 +228,8 @@ class DeckStateManager:
             await self._state.broadcast(
                 {"type": "preload", "key": key, "source": _source_payload(source)}
             )
+            if self._update_hint(key, source, candidates):
+                await self._state.broadcast_state()
             log.info("Unassigned Track Video Ready: [%s] %s", source.kind, source.label)
             return source, candidates
         finally:
@@ -339,7 +363,7 @@ class DeckStateManager:
         if changed:
             await state.broadcast_state()
 
-    async def reresolve_key(self, key: str) -> tuple[bool, bool]:
+    async def reresolve_key(self, key: str, *, registered=False) -> tuple[bool, bool]:
         """Re-run the resolve chain for whichever deck currently holds `key`. Used by the admin
         pre-mapping API: on_deck_track dedupes identical re-loads, so without this a mapping
         saved after the track was loaded would not take effect until a different track cycles
@@ -353,6 +377,13 @@ class DeckStateManager:
         the picture, and pressing 登録 has to change it.
         """
         self._identity_prepared.pop(key, None)
+        task = self._identity_tasks.get(key)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        hint = next((t for t in self._state.unassigned_tracks if t["key"] == key), None)
+        if hint:
+            await self.on_identity_track(hint["artist"], hint["title"], source=hint["source"])
         found = False
         switching = False
         for deck_num, deck in self._decks.items():
@@ -362,6 +393,9 @@ class DeckStateManager:
             deck.generation += 1
             deck.source, deck.candidates, deck.ready = None, [], False
             if self._master_key == key:
+                # A mapping saved during idle may finish before the first PLAY.
+                self._idle_mapping = ((key, time.monotonic()) if registered and self._idle_showing
+                                      and deck_num == self._master_deck else None)
                 # Let _resolve_deck's deferred-switch path swap the live video when ready.
                 self._pending_master_key = key
                 switching = True
@@ -442,14 +476,39 @@ class DeckStateManager:
 
     async def _leave_idle(self, deck_num: int) -> None:
         """Music again. Put the playing deck's video back up."""
-        deck = self._decks.get(self._master_deck)
+        selected = self._master_deck
+        master = deck = self._decks.get(selected)
+        saved, self._idle_mapping = self._idle_mapping, None
         if deck is None or not deck.playing:
-            deck = self._decks.get(deck_num)
+            selected = deck_num
+            deck = self._decks.get(selected)
+            # A split MASTER/PLAY can otherwise discard the DJ's explicit choice.
+            # Never override a playable partner, or a track still resolving there.
+            if (saved and time.monotonic() - saved[1] <= 30
+                    and master and master.key == self._master_key == saved[0]
+                    and master.ready and master.source and master.source.kind != "fallback"
+                    and deck and deck.ready and deck.source and deck.source.kind == "fallback"):
+                selected, deck = self._master_deck, master
         if deck is None or not deck.ready or deck.source is None:
             self._pending_master_key = deck.key if deck is not None else None
             return
-        log.info("Playing again — restoring Deck%s's video", self._master_deck or deck_num)
+        log.info("Playing again — restoring Deck%s's video (PLAY Deck%s)", selected, deck_num)
         await self._switch_to(deck.key, deck.source, deck.candidates, None)
+
+    async def show_ready_deck(self, number: int, key: str) -> bool:
+        """Explicit output override. Never change the transport or the physical MASTER."""
+        deck = self._decks.get(number)
+        if (not deck or not key or deck.key != key or not deck.ready
+                or not deck.source or deck.source.kind == "fallback"):
+            return False
+        self._idle_mapping = None
+        self._cancel_idle()
+        self._idle_showing = False
+        track = TrackInfo(artist=deck.artist, title=deck.title, source="manual")
+        self._state.current_track = track
+        self._nowplaying.write(track)
+        await self._switch_to(key, deck.source, deck.candidates, None, manual_output=True)
+        return True
 
     async def _release_ghost(self, why: str) -> None:
         """Let the outgoing video go: the two songs are no longer both playing."""
@@ -479,6 +538,8 @@ class DeckStateManager:
         await self._state.broadcast_state()
 
     async def on_tempo_master_changed(self, deck_num: int | None) -> None:
+        if self._master_deck != deck_num:
+            self._idle_mapping = None
         self._master_deck = deck_num
         self._state.tempo_master_deck = deck_num
         if deck_num is not None:
@@ -555,6 +616,7 @@ class DeckStateManager:
         source: VideoSource,
         candidates: list[Candidate],
         latency_start: float | None,
+        *, manual_output: bool = False,
     ) -> None:
         self._pending_master_key = None
         if key != IDLE_KEY:
@@ -577,6 +639,7 @@ class DeckStateManager:
         await self._state.broadcast(
             {
                 "type": "switch",
+                "manual_output": manual_output,
                 "key": key,
                 "source": _source_payload(source),
                 "crossfade_ms": self._config.video.crossfade_ms,

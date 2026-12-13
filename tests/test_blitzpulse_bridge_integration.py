@@ -31,6 +31,7 @@ class BlitzPulseBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.bridge_port = _free_port()
         self.blitzpulse_port = _free_port()
         config = AppConfig()
+        config.bridge.port = self.bridge_port
         config.bridge.metadata_settle_ms = 5
         config.bridge.play_stop_seconds = 0.05
         config.realtime.bridge_url = f"ws://127.0.0.1:{self.bridge_port}/events"
@@ -184,7 +185,7 @@ class BlitzPulseBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="settings-card"', html)
         self.assertIn('id="local-folder-card"', html)
         self.assertIn('id="local-video-options"', html)
-        self.assertIn("認識完了後にロードした曲", html)
+        self.assertIn("初期認識中でも曲を割り当て", html)
         self.assertIn("/api/local_dir/browse", script)
         self.assertIn("setInterval(loadLocalFiles, 5000)", script)
         # The hand-typed YouTube search: a free-text box, and results rendered
@@ -200,6 +201,17 @@ class BlitzPulseBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("initCollapsibles", script)
         self.assertIn("no-store", html_headers.get("Cache-Control", ""))
         self.assertIn("no-store", script_headers.get("Cache-Control", ""))
+
+    async def test_apple_track_loaded_before_startup_can_be_placed_without_a_load_event(self):
+        from unittest.mock import patch
+        await self._wait_state(lambda state: state["link_connected"])
+        with patch("server.web.routes_admin.read_apple_tracks",
+                   return_value=[{"artist": "Singer", "title": "Song"}]):
+            await self._request(self.blitzpulse_base, "POST", "/api/decks/place_named/1",
+                                {"key": track_key("Singer", "Song"), "collection": True})
+        state = await self._wait_state(
+            lambda s: s.get("decks", {}).get("1", {}).get("title") == "Song")
+        self.assertIsNone(state["track"])
 
     async def test_two_decks_keep_their_tracks_and_only_master_reaches_now_playing(self):
         await self._wait_state(lambda state: state["link_connected"])
@@ -276,17 +288,15 @@ class BlitzPulseBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         silent = await self._request(self.blitzpulse_base, "GET", "/api/state")
         self.assertIsNone(silent["track"])
         self.assertIsNone(silent["source"])
-
-        await self._request(
-            self.bridge_base,
-            "POST",
-            "/debug/deck/2/load",
-            {"artist": artist, "title": title},
-        )
+        hint = silent["unassigned_tracks"][0]
+        self.assertEqual(hint["key"], key)
+        self.assertTrue(hint["ready"])
+        await self._request(self.blitzpulse_base, "POST", "/api/decks/place_named/2", {"key": key})
         loaded = await self._wait_state(
             lambda state: state.get("decks", {}).get("2", {}).get("ready") is True
         )
         self.assertIsNone(loaded["track"])
+        self.assertEqual(loaded["unassigned_tracks"], [])
         await self._request(self.bridge_base, "POST", "/debug/master/2", {})
         switched = await self._wait_state(
             lambda state: (state.get("track") or {}).get("title") == title
@@ -301,7 +311,8 @@ class OutputLoopRegressionTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("YT.PlayerState.ENDED", script)
         self.assertIn('video.addEventListener("ended"', script)
-        self.assertIn("activeKey === key", script)
+        self.assertIn("prepared.get(activeKey) === entry", script)
+        self.assertIn("YT.PlayerState.ENDED && onAir()", script)
 
 
 if __name__ == "__main__":

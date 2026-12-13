@@ -180,19 +180,43 @@
     } else if (source.kind === "youtube") {
       entry.readyPromise = (async () => {
         await ytApiReady;
-        if (faderMix && prepared.get(key) !== entry) return;
+        if (prepared.get(key) !== entry) return;
         const div = document.createElement("div");
         div.id = `yt_${Math.random().toString(36).slice(2)}`;
         fgWrap.appendChild(div);
         await new Promise((resolve) => {
           let resolved = false;
           const finish = () => { if (!resolved) { resolved = true; resolve(); } };
+          // Track the layer itself: registering a mapping can rename its pool key.
+          let released = false;
+          const onAir = () => !released && !entry.failed &&
+            (entry.wanted || prepared.get(activeKey) === entry || prepared.get(ghostKey) === entry);
+          let rewinding = false, lastDuration = 0, stableTicks = 0;
+          const timer = setInterval(() => {
+            if (!entry.isPlaying || !onAir()) return;
+            const player = entry.player;
+            if (player.getPlayerState() !== YT.PlayerState.PLAYING) return;
+            const duration = player.getDuration();
+            const time = player.getCurrentTime();
+            if (!Number.isFinite(duration) || duration < 3 || !Number.isFinite(time)) return;
+            // Live streams count elapsed time as duration. Do not seek a live edge.
+            stableTicks = duration === lastDuration ? stableTicks + 1 : 0;
+            lastDuration = duration;
+            if (stableTicks < 4 || player.getVideoData?.()?.isLive || time >= duration) return;
+            const lead = Math.min(1.5, duration * 0.1);
+            if (time < duration - lead) {
+              rewinding = false;
+            } else if (!rewinding) {
+              rewinding = true;
+              player.seekTo(0, true);
+            }
+          }, 250);
+          entry.release = () => { released = true; clearInterval(timer); finish(); };
           entry.player = new YT.Player(div.id, {
             videoId: source.video_id,
             playerVars: {
               // A deck preload must never play a non-MASTER video, even while hidden.
-              // cueVideoById() below buffers it without advancing playback; activate()
-              // is the only path that calls playVideo().
+              // Cue a single-item playlist without starting playback.
               autoplay: 0, mute: 1, controls: 0, disablekb: 1, playsinline: 1,
               modestbranding: 1, rel: 0, loop: 1, playlist: source.video_id,
               iv_load_policy: 3, cc_load_policy: 0, fs: 0, annotations: 3,
@@ -201,7 +225,8 @@
               onReady: (e) => {
                 e.target.mute();
                 disableCaptions(e.target);
-                e.target.cueVideoById(source.video_id);
+                e.target.cuePlaylist([source.video_id], 0, 0);
+                e.target.setLoop(true);
               },
               onStateChange: (e) => {
                 // YT.PlayerState.CUED === 5.  The player is ready but has never played;
@@ -225,11 +250,10 @@
                 if (e.data === YT.PlayerState.PAUSED || e.data === 5) {
                   entry.isPlaying = false;
                 }
-                // loop:1 + playlist normally loops, but cueVideoById() is used
-                // for silent deck preloading and some IFrame API versions lose
-                // the single-item playlist after that call. Restart only the
-                // visible MASTER layer; a hidden deck must remain cued.
-                if (e.data === YT.PlayerState.ENDED && (activeKey === key || entry.wanted)) {
+                // Background browser timers can miss the pre-end seek.
+                if (e.data === YT.PlayerState.ENDED && onAir()) {
+                  entry.isPlaying = false;
+                  rewinding = false;
                   e.target.seekTo(0, true);
                   e.target.playVideo();
                 }
@@ -554,8 +578,8 @@
     } catch (e) { /* defaults */ }
 
     if (new URLSearchParams(location.search).get("mix") === "flx4") {
-      const pair = new URLSearchParams(location.search).get("decks") || "1,2";
-      const slots = /^[1-4],[1-4]$/.test(pair) && pair[0] !== pair[2] ? pair.split(",") : ["1", "2"];
+      const pair = new URLSearchParams(location.search).get("decks");
+      const slots = /^[1-4],[1-4]$/.test(pair) && pair[0] !== pair[2] ? pair.split(",") : null;
       faderMix = createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots });
       watchFaders(faderMix, true);
       connect();

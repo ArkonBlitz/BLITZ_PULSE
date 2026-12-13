@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from server.config import persist_local_video_directory, persist_scalar
 from server.detection.base import TrackInfo
+from server.detection.apple_collection import read_apple_tracks
 from server.logging_setup import get_logger
 from server.matching.normalize import track_key
 from server.matching import niconico
@@ -205,9 +206,29 @@ async def api_research(request: Request):
     return {"ok": True}
 
 
+class FaderOrder(BaseModel):
+    swapped: bool
+
+
+@router.post("/api/flx4/order")
+async def api_fader_order(request: Request, body: FaderOrder):
+    state = request.app.state.ctx.state
+    state.flx4_swapped = body.swapped
+    await state.broadcast_state()
+    return {"ok": True}
+
+
 class ForceTrackRequest(BaseModel):
     artist: str
     title: str
+
+
+@router.post("/api/decks/show/{deck}")
+async def api_show_ready_deck(request: Request, deck: int, body: ForceTrackRequest):
+    key = track_key(body.artist, body.title)
+    if not await request.app.state.ctx.deck_manager.show_ready_deck(deck, key):
+        raise HTTPException(409, "曲が変わったか映像の準備ができていません。")
+    return {"ok": True}
 
 
 @router.post("/api/force_track")
@@ -293,11 +314,33 @@ async def api_calibrate_deck(request: Request, deck: int):
 @router.post("/api/decks/place_waiting/{deck}")
 async def api_place_waiting_track(request: Request, deck: int):
     """Forward "the waiting track is on this deck" to the Bridge state owner."""
+    return await _place_track(request, deck)
+
+
+class PlaceTrackRequest(BaseModel):
+    key: str
+    collection: bool = False
+
+
+@router.post("/api/decks/place_named/{deck}")
+async def api_place_named(request: Request, deck: int, body: PlaceTrackRequest):
+    tracks = (await apple_music_collection(request) if body.collection
+              else request.app.state.ctx.state.unassigned_tracks)
+    track = next((t for t in tracks if t["key"] == body.key), None)
+    if not track:
+        raise HTTPException(409, "候補が変わりました。曲を選び直してください。")
+    return await _place_track(request, deck, track)
+
+
+async def _place_track(request, deck, track=None):
     bridge = request.app.state.ctx.config.bridge
-    url = f"http://{bridge.host}:{bridge.port}/api/decks/place_waiting/{deck}"
+    action = "place_named" if track else "place_waiting"
+    url = f"http://{bridge.host}:{bridge.port}/api/decks/{action}/{deck}"
+    data = json.dumps({"artist": track["artist"], "title": track["title"]}).encode() if track else b""
 
     def call() -> dict:
-        payload = urllib.request.Request(url, data=b"", method="POST")
+        payload = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(payload, timeout=3.0) as response:
             return json.load(response)
 
@@ -537,6 +580,18 @@ def _extract_video_id(value: str) -> str | None:
     return candidate if _YT_ID_RE.match(candidate) else None
 
 
+@router.get("/api/collection/apple-music")
+async def apple_music_collection(request: Request):
+    try:
+        tracks = await asyncio.to_thread(read_apple_tracks)
+    except Exception as exc:
+        log.warning("Apple Music collection unavailable (%s)", type(exc).__name__)
+        raise HTTPException(503, "rekordboxのコレクションを読み込めません。DBの設定を確認してください。") from None
+    mapping = request.app.state.ctx.mapping
+    return [dict(t, key=track_key(t["artist"], t["title"]),
+                 mapped=bool(mapping.get(t["artist"], t["title"]))) for t in tracks]
+
+
 @router.get("/api/mappings")
 async def api_mappings(request: Request):
     ctx = request.app.state.ctx
@@ -695,7 +750,7 @@ async def api_add_mapping(body: AddMappingRequest, request: Request):
     ctx.mapping.set(artist, title, entry)
     key = track_key(artist, title)
     # すでにデッキにロード済みの曲なら、その場でプリロードし直して反映する
-    reresolved, switching = await ctx.deck_manager.reresolve_key(key)
+    reresolved, switching = await ctx.deck_manager.reresolve_key(key, registered=True)
     applied = switching or await _show_now_if_current(ctx, key)
     return {"ok": True, "key": key, "reresolved": reresolved, "applied": applied}
 

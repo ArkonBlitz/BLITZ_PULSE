@@ -274,6 +274,8 @@ class DirectMemoryProvider:
     async def _monitor_once_forever(
         self, *, last_available: bool | None, last_master: int | None
     ) -> None:
+        retry = None
+        retry_state = None
         try:
             while True:
                 # Switch layouts between scans on this task. A version change
@@ -309,6 +311,12 @@ class DirectMemoryProvider:
                     continue
 
                 if self._state is None:
+                    # A worker cannot be stopped mid-scan. Discard its old result
+                    # before starting discovery for a new process or layout.
+                    if retry is not None:
+                        await asyncio.gather(retry, return_exceptions=True)
+                        retry = retry_state = None
+                        continue
                     self._state = await asyncio.to_thread(self._discover)
                     if self.requested_version != self._version or not self.discovery_enabled:
                         self._state = None
@@ -342,14 +350,29 @@ class DirectMemoryProvider:
                 # Every load then lands on that one deck. Try again once the DJ
                 # has actually put something on the other deck.
                 if (
-                    len(self._state.deck_blocks) < DECK_BLOCKS_EXPECTED
+                    retry is None
+                    and self._state.confirmed_deck_count < DECK_BLOCKS_EXPECTED
                     and time.monotonic() - self._discovered_at > self._pair_retry_after
                 ):
-                    log.info("only one deck found; looking for the other one again")
-                    previous = dict(self._state.numbers())
-                    found = await asyncio.to_thread(self._discover)
-                    if self.requested_version != self._version or not self.discovery_enabled:
+                    log.info("looking for the second deck while continuing to poll")
+                    retry_state = self._state
+                    retry = asyncio.create_task(asyncio.to_thread(self._discover))
+                if retry is not None and retry.done():
+                    finished, original = retry, retry_state
+                    retry = retry_state = None
+                    try:
+                        found = finished.result()
+                    except Exception:
+                        log.exception("second deck scan failed; retaining active decks")
+                        found = None
+                    # A MASTER edge may already have completed the pair while
+                    # the independent scan was running. Never undo that edge.
+                    if (original is not self._state
+                            or self._state.confirmed_deck_count >= DECK_BLOCKS_EXPECTED):
                         continue
+                    if found is not None and found.pid != self._state.pid:
+                        found = None
+                    previous = dict(self._state.numbers())
                     # Timed from the end of the attempt, not its start. Started
                     # at the beginning, a 25s discovery left 20s of polling out
                     # of every 45 and the loop spent most of its life blind.
@@ -380,7 +403,7 @@ class DirectMemoryProvider:
                                 block,
                             )
                         log.info("deck numbering: %s", found.describe())
-                    if len(self._state.deck_blocks) < DECK_BLOCKS_EXPECTED:
+                    if self._state.confirmed_deck_count < DECK_BLOCKS_EXPECTED:
                         self._pair_retry_after = min(
                             self._pair_retry_after * 2, PAIR_RETRY_MAX_SECONDS
                         )
@@ -427,6 +450,10 @@ class DirectMemoryProvider:
                 await asyncio.sleep(self._interval)
         except asyncio.CancelledError:
             return
+        finally:
+            if retry is not None:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
 
     def _discover(self) -> "_Discovered | None":
         layout = self._layout or {}
@@ -949,6 +976,12 @@ class _Discovered:
     @property
     def deck_blocks(self) -> list[int]:
         return list(self._deck_numbers)
+
+    @property
+    def confirmed_deck_count(self) -> int:
+        # A reserved label cannot publish a position. Counting it here can
+        # permanently disable the retry while the UI is still waiting at 1/2.
+        return len(self._deck_numbers.keys() - self._unconfirmed)
 
     def deck_of(self, block: int) -> int | None:
         return self._deck_numbers.get(block)

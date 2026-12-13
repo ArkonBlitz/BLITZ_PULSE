@@ -7,10 +7,10 @@ const create = vm.runInNewContext(js + '\ncreateFaderMix');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const left = {kind:'local',play_url:'left'}, right = {kind:'youtube',play_url:'right'};
 const deck = source => ({playing:true, ready:true, preload_source:source});
-function setup() {
+function setup(slots) {
   const prepared = new Map();
   const handle = create({
-    prepared, sourceId: s => s.play_url, destroyEntry:k => prepared.delete(k),
+    prepared, slots, sourceId: s => s.play_url, destroyEntry:k => prepared.delete(k),
     prepare(key, source) {
       const entry = {container:{style:{}}, readyPromise:Promise.resolve(), plays:0};
       const play = () => entry.plays++;
@@ -68,4 +68,34 @@ test('missing MIDI uses regular video and a stopped deck cannot steal the blend'
   assert.equal(style('right').opacity,'0');
   handle({type:'faders',status:'offline',levels:[null,null]});
   assert.equal(style('left').opacity,'1');
+});
+
+test('live inversion fixes a closed playing channel, fixed URLs stay pinned', async () => {
+  for (const slots of [undefined, ['1','2']]) {
+    const {handle,cc,state,style}=setup(slots);
+    state.decks[2].playing=false;
+    handle(state);
+    cc(0,127); await tick(); await tick();
+    assert.equal(style('idle').opacity,'1');
+    handle({...state,flx4_swapped:true});
+    assert.equal(style('idle').opacity, slots ? '1' : '0');
+    assert.equal(style('left').opacity,'1');
+    cc(0,0);
+    assert.equal(style('idle').opacity,'1');
+  }
+});
+test('manual output survives heartbeat, movement restores the faders', async () => {
+  const {handle,cc,state,style}=setup();
+  state.decks[2].playing=false;
+  handle(state);
+  cc(0,127); await tick(); await tick();
+  handle({type:'switch',manual_output:true,source:left});
+  cc(0,127);
+  assert.equal(style('idle').opacity,'0');
+  assert.equal(style('left').opacity,'1');
+  cc(0,120);
+  assert.equal(style('idle').opacity,'1');
+  cc(0,0);
+  handle({type:'switch',manual_output:true,source:left});
+  assert.equal(style('idle').opacity,'1');
 });

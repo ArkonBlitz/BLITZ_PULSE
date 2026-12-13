@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from server.config import AppConfig, RESOURCE_ROOT, load_config
+from server.detection.apple_collection import AppleAccess
 from server.detection.base import TrackInfo
 from server.detection.manager import DetectionManager
 from server.logging_setup import get_logger, setup_logging
@@ -319,7 +321,7 @@ def build_app(config: AppConfig) -> FastAPI:
             bridge_client.provider == "direct_memory"
             or bridge_client.master_control_expected
         ):
-            await deck_manager.on_identity_track(track.artist, track.title, "")
+            await deck_manager.on_identity_track(track.artist, track.title, "", source=track.source)
             return
         await on_track_change(track)
 
@@ -353,6 +355,10 @@ def build_app(config: AppConfig) -> FastAPI:
         if bridge_client is not None:
             await bridge_client.start()
         task = asyncio.create_task(detection_manager.run())
+        apple_task = None
+        if (sys.platform == "win32" and bridge_client is not None
+                and config.rekordbox.detection_method != "none"):
+            apple_task = asyncio.create_task(AppleAccess().run(deck_manager.on_identity_track))
         # Printed here rather than only in start.bat: by the time the server is
         # ready the startup banner has scrolled away behind the log lines, and
         # the OBS address is the one thing needed before a set can begin.
@@ -370,6 +376,9 @@ def build_app(config: AppConfig) -> FastAPI:
             # 404 and stay just as black, only harder to explain.
             await apply_source(resolver.fallback_source(), [], "idle fallback")
         yield
+        if apple_task is not None:
+            apple_task.cancel()
+            await asyncio.gather(apple_task, return_exceptions=True)
         detection_manager.stop()
         if bridge_client is not None:
             await bridge_client.stop()

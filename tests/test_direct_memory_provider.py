@@ -848,7 +848,7 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
             deck_blocks=list(blocks),
         )
 
-    async def _run_retry(self, *, second_block=OTHER, retry_target=None):
+    async def _run_retry(self, *, second_block=OTHER, retry_target=None, stay_on_second=False, slow=False):
         """One startup discovery finding MASTER, one retry finding the other."""
         positions = {MASTER: 12.5, OTHER: 30.0}
         if retry_target is not None:
@@ -873,6 +873,13 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
 
         def discover(_self):
             calls["n"] += 1
+            if calls["n"] == 2 and slow:
+                import time
+                before = len(sink.deck_positions)
+                time.sleep(0.1)
+                calls["during"] = len(sink.deck_positions) - before
+            if calls["n"] == 2 and stay_on_second:
+                process.master = second_block
             if calls["n"] == 2 and retry_target is not None:
                 process.master = retry_target
             return results.pop(0) if results else self._discovered([second_block])
@@ -896,6 +903,18 @@ class PairRetryTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.35)
                 await provider.stop()
         return sink, provider, calls
+
+    async def test_polling_continues_during_slow_retry(self):
+        _, _, calls = await self._run_retry(slow=True)
+        self.assertGreater(calls["during"], 0)
+
+    async def test_reserved_deck_does_not_stop_pair_retries(self):
+        sink, provider, calls = await self._run_retry(stay_on_second=True)
+        self.assertGreaterEqual(calls["n"], 3)
+        self.assertEqual(provider._state.confirmed_deck_count, 1)
+        self.assertEqual(len(provider._state.deck_blocks), 2)
+        self.assertGreater(provider._pair_retry_after, 0.05)
+        self.assertNotIn(3, sink.tempo_masters)
 
     async def test_a_retry_keeps_the_deck_it_already_had(self):
         sink, provider, _ = await self._run_retry()

@@ -136,15 +136,18 @@
   #local-dir[readonly] { color: var(--text-secondary); cursor: default; }
   .mapping-grid { display: grid; gap: 10px; }
   .mapping-grid .identity { display: grid; grid-template-columns: 1fr 1.4fr; gap: 8px; }
-  ul#premap-candidates, ul#mappings { display: grid; gap: 7px; margin: 12px 0 0; padding: 0; list-style: none; }
-  ul#premap-candidates:empty { margin: 0; }
-  ul#premap-candidates li, ul#mappings li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 12px; background: var(--panel-raised); border: 1px solid var(--line); border-radius: 6px; }
+  :is(ul#premap-candidates, #detected-tracks ul), ul#mappings { display: grid; gap: 7px; margin: 12px 0 0; padding: 0; list-style: none; }
+  :is(ul#premap-candidates, #detected-tracks ul):empty { margin: 0; }
+  :is(ul#premap-candidates, #detected-tracks ul) li, ul#mappings li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 12px; background: var(--panel-raised); border: 1px solid var(--line); border-radius: 6px; }
+  #detected-tracks .deck { margin-top: 10px; }
+  #detected-tracks .btn-row { margin: 10px 0; }
+  #detected-tracks summary { cursor: pointer; }
   .cand-info { min-width: 0; }
   .cand-info .title { overflow-wrap: anywhere; }
   .cand-info .meta { margin-top: 2px; color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
   /* A search result is picked by eye: the thumbnail is what tells a live
      performance from a lyric video before the DJ commits to it. */
-  ul#premap-candidates li.cand { align-items: stretch; gap: 12px; padding: 9px 10px; }
+  :is(ul#premap-candidates, #detected-tracks ul) li.cand { align-items: stretch; gap: 12px; padding: 9px 10px; }
   .cand-rank { flex: none; width: 20px; padding-top: 20px; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
   .cand-thumb { flex: none; width: 116px; aspect-ratio: 16 / 9; border-radius: 4px; border: 1px solid var(--line); background: #000; object-fit: cover; }
   .cand-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; justify-content: center; }
@@ -157,7 +160,7 @@
   .cand-actions a { color: var(--text-muted); font-size: 11px; text-align: center; text-decoration: none; }
   .cand-actions a:hover { color: var(--accent); text-decoration: underline; }
   @media (max-width: 720px) {
-    ul#premap-candidates li.cand { flex-direction: row; flex-wrap: wrap; }
+    :is(ul#premap-candidates, #detected-tracks ul) li.cand { flex-direction: row; flex-wrap: wrap; }
     .cand-rank { display: none; }
     .cand-actions { flex-direction: row; width: 100%; }
   }
@@ -195,7 +198,7 @@
     .np-source { padding-top: 0; }
     .form-row { align-items: stretch; flex-direction: column; }
     .form-row button { width: 100%; }
-    ul#premap-candidates li, ul#mappings li { align-items: flex-start; flex-direction: column; }
+    :is(ul#premap-candidates, #detected-tracks ul) li, ul#mappings li { align-items: flex-start; flex-direction: column; }
   }
 </style>
 </head>
@@ -244,7 +247,12 @@
       </div>
     </section>
     <section class="card" id="deck-status-card">
-      <div class="section-head"><div><h2>Deck</h2><div class="hint">認識完了後にロードした曲を表示します</div></div></div>
+      <div class="section-head"><div><h2>Deck</h2><div class="hint">初期認識中でも曲を割り当てられます。起動前にLOADしたApple Music曲はマッピングから選べます。</div></div></div>
+      <div class="btn-row">
+        <button id="flx4-swap">FLX4 左右入替</button>
+        <span class="hint" id="flx4-order" role="status"></span>
+      </div>
+      <p class="hint">左右入替は通常の ?mix=flx4 に即時反映されます。decks指定のURLは固定です。「今すぐ出力」は次のフェーダー操作か映像切替まで有効です。両方0%では待機します。</p>
       <div id="deck-discovering" class="deck" hidden>
         <div class="deck-head"><span class="deck-chip">認識中</span></div>
         <div class="deck-track"><span id="deck-discovering-title">rekordboxのDeckを確認しています</span> <span id="deck-discovering-elapsed"></span></div>
@@ -259,7 +267,7 @@
             <div class="form-row"><input type="text" id="deck1-local" list="local-video-options" placeholder="動画名を検索" autocomplete="off" /><button class="primary" onclick="assignToDeck('1','local')">ローカル映像を割り当て</button></div>
             <div class="form-row"><input type="text" id="deck1-youtube" placeholder="YouTube / ニコニコ URL・動画ID" /><button onclick="searchForDeck('1')">検索</button><button class="primary" onclick="assignToDeck('1','youtube')">割り当て</button></div>
             <div class="deck-candidates" id="deck1-candidates"></div>
-            <div class="deck-actions"><button class="ghost" onclick="clearDeckDisplay('1')">古い曲表示を消す</button></div>
+            <div class="deck-actions"><button id="deck1-show" class="primary" disabled>今すぐ出力</button><button class="ghost" onclick="clearDeckDisplay('1')">古い曲表示を消す</button></div>
           </div>
         </article>
         <article class="deck">
@@ -270,10 +278,11 @@
             <div class="form-row"><input type="text" id="deck2-local" list="local-video-options" placeholder="動画名を検索" autocomplete="off" /><button class="primary" onclick="assignToDeck('2','local')">ローカル映像を割り当て</button></div>
             <div class="form-row"><input type="text" id="deck2-youtube" placeholder="YouTube / ニコニコ URL・動画ID" /><button onclick="searchForDeck('2')">検索</button><button class="primary" onclick="assignToDeck('2','youtube')">割り当て</button></div>
             <div class="deck-candidates" id="deck2-candidates"></div>
-            <div class="deck-actions"><button class="ghost" onclick="clearDeckDisplay('2')">古い曲表示を消す</button></div>
+            <div class="deck-actions"><button id="deck2-show" class="primary" disabled>今すぐ出力</button><button class="ghost" onclick="clearDeckDisplay('2')">古い曲表示を消す</button></div>
           </div>
         </article>
       </div>
+      <div id="detected-tracks" hidden></div>
       <div id="prepared" class="deck" hidden>
         <div class="deck-head"><span class="deck-chip">Deck判定待ち</span></div>
         <div class="deck-track" id="prepared-track">-</div>
@@ -298,7 +307,7 @@
         <p class="hint">ニコニコに曲名・アーティスト名を送信します。外部プレーヤーで再生が始まらない場合があります。本番前にURL登録で再生を確認してください。</p>
         <label><input type="checkbox" id="yt-auto" disabled> YouTube自動検索・自動選択</label>
         <span class="hint" id="yt-auto-note" role="status"></span>
-        <p class="hint">オンにすると未登録曲のアーティスト名・曲名をYouTubeへ送り、API枠を使います。高一致の候補は確認なしで出力します。誤選択・再生制限・利用上限に注意し、上映や配信の権利と利用規約を確認のうえ、ご自身の責任で使用してください。</p>
+        <p class="hint">オンにするとApple Musicの追加・試聴などで検出したDeck未確定の候補も含め、未登録曲のアーティスト名・曲名をYouTubeへ送り、API枠を使います。高一致の候補は確認なしで出力します。誤選択・再生制限・利用上限に注意し、上映や配信の権利と利用規約を確認のうえ、ご自身の責任で使用してください。</p>
         <p class="hint">手動登録では無音の埋め込み再生を確認してから保存します。OBSでの再生を保証するものではありません。</p>
       </div>
       <div class="mapping-source">
@@ -306,6 +315,25 @@
         <button class="ghost" onclick="fillFromDeck('1')">Deck 1の曲を入力</button>
         <button class="ghost" onclick="fillFromDeck('2')">Deck 2の曲を入力</button>
       </div>
+      <details class="sub-collapse" id="apple-collection">
+        <summary>Apple Music 曲をコレクションから選ぶ</summary>
+        <div class="form-row">
+          <input id="apple-filter" type="text" placeholder="アーティスト・曲名で絞り込み" aria-label="Apple Music 曲の絞り込み" />
+          <button id="apple-refresh" type="button">再読み込み</button>
+        </div>
+        <p class="hint" id="apple-status" role="status"></p>
+        <div class="form-row">
+          <select id="apple-tracks" aria-label="rekordboxのApple Music曲"></select>
+          <button id="apple-use" type="button" disabled>曲を入力</button>
+          <button id="apple-search" type="button" disabled>映像を検索</button>
+        </div>
+        <div class="btn-row">
+          <button data-apple-slot="1" disabled>Deck 1に割り当て</button>
+          <button data-apple-slot="2" disabled>Deck 2に割り当て</button>
+        </div>
+        <p class="hint" id="apple-placement" role="status"></p>
+        <p class="hint">割り当てると選んだDeckの曲名を上書きします。rekordboxに追加した曲が対象です。同じアーティスト・曲名の音源は映像の登録を共有します。</p>
+      </details>
       <div class="mapping-grid">
         <div class="identity"><input type="text" id="premap-artist" placeholder="アーティスト" /><input type="text" id="premap-title" placeholder="曲名" /></div>
         <div class="form-row"><input type="text" id="premap-local" list="local-video-options" placeholder="動画名を検索" autocomplete="off" /><button class="primary" onclick="addMapping('local')">ローカル映像で登録</button></div>
@@ -369,7 +397,7 @@
   </main>
 </div>
 <script src="/static/niconico.js?v=20261213-3"></script>
-<script src="/static/fader_mix.js?v=20261213-3"></script>
+<script src="/static/fader_mix.js?v=20261214-3"></script>
 <dialog id="yt-check" aria-labelledby="yt-check-title">
   <h2 id="yt-check-title">動画の再生確認</h2>
   <p id="yt-track" class="hint"></p>
@@ -378,6 +406,6 @@
   <div class="btn-row"><button id="yt-cancel">キャンセル</button><button id="yt-retry" class="primary" hidden>再試行</button></div>
 </dialog>
 <script src="/static/youtube_preview.js?v=20261213-3"></script>
-<script src="/static/admin.js?v=20261213-3"></script>
+<script src="/static/admin.js?v=20261214-3"></script>
 </body>
 </html>
