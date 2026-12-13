@@ -104,3 +104,11 @@ start.batのウィンドウで Ctrl+C を押してください。
 
 表示する映像・楽曲の著作権、およびrekordbox・YouTubeの利用規約は
 利用者自身の責任で遵守してください。
+
+【ライセンス】
+Copyright (c) 2026 blitz (ark-on.com)
+BLITZ PULSE 本体は GNU GPL 第3版（GPL-3.0-only）で提供され、無保証です。
+GPL 第3版に従って改変・再配布・販売できます。実行ファイルを配布する場合は
+第6条に従い、その版に対応するソースコードも提供してください。
+詳細は同梱の LICENSE と THIRD_PARTY_NOTICES.md を参照してください。
+ソースコードの公開先 https://github.com/ArkonBlitz/BLITZ_PULSE

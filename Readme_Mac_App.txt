@@ -74,3 +74,11 @@ MacのChromeでrekordboxウィンドウを選び、点灯・消灯の見本を�
 
 Apple Silicon版をIntel Mac用として配布しないでください。
 初回の警告も減らした一般配布には、Developer ID署名とAppleの公証が別途必要です。
+
+【ライセンス】
+Copyright (c) 2026 blitz (ark-on.com)
+BLITZ PULSE 本体は GNU GPL 第3版（GPL-3.0-only）で提供され、無保証です。
+GPL 第3版に従って改変・再配布・販売できます。実行ファイルを配布する場合は
+第6条に従い、その版に対応するソースコードも提供してください。
+詳細は同梱の LICENSE と THIRD_PARTY_NOTICES.md を参照してください。
+ソースコードの公開先 https://github.com/ArkonBlitz/BLITZ_PULSE

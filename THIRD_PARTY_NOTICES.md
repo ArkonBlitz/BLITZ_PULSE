@@ -19,7 +19,8 @@ API、サービスを利用します。BLITZ PULSE 本体のライセンス（[L
   - Windows APIは**READ ONLY**のみ（`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`）。
     `PROCESS_VM_WRITE` / `WriteProcessMemory` は使用しません。
   - 固定オフセットを埋め込まず、実行時に署名探索します。
-- したがってGPLバイナリの再配布義務は発生しません。配布物には外部実行ファイルを含みません。
+- この機能のために第三者製の外部実行ファイルは同梱していません。
+  BLITZ PULSE 本体の配布には [GPL v3](./LICENSE) が適用されます。
 
 ## 2. YouTube Data API v3 / YouTube IFrame Player API
 
