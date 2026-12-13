@@ -1,6 +1,6 @@
 # BLITZ PULSE 詳細ガイド
 
-[Windows版のダウンロードと初回の使い方](README.md) ・ [設計資料](ARCHITECTURE.md)
+[Windows版のダウンロードと初回の使い方](../README.md) ・ [設計資料](ARCHITECTURE.md)
 
 以下はソースから起動する場合の手順と設定の解説です。Windowsポータブル版にはPythonが同梱されています。
 
@@ -8,7 +8,7 @@
 
 Copyright (c) 2026 blitz (ark-on.com)
 
-BLITZ PULSE 本体は [GNU General Public License 第3版](./LICENSE)（`GPL-3.0-only`）で提供します。
+BLITZ PULSE 本体は [GNU General Public License 第3版](../LICENSE)（`GPL-3.0-only`）で提供します。
 この版から、GPL v3 の条件に従って、商用利用、改変、無償・有償での再配布ができます。
 
 - 再配布時は著作権表示とライセンス、無保証に関する表示を保持し、GPL v3 の全文を同梱してください。
@@ -26,7 +26,7 @@ APIの利用枠を消費します。候補が自動で出力され、意図し�
 API上限・OBSの環境により再生できない場合があります。再生確認は上映・配信の許諾を意味しません。
 利用者の責任でYouTubeの利用規約、API規約、著作権、上映・公衆送信の許諾を確認してください。
 
-- 特に留意（詳細は [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）:
+- 特に留意（詳細は [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)）:
   - Rekordbox Bridge は**BLITZ PULSE独自のクリーンルーム実装**です。第三者製ツールの
     コード・データ形式・オフセットは一切使用しておらず、外部実行ファイルの導入も不要です。
   - rekordbox のメモリ/DB 読み取りは rekordbox の EULA に抵触する可能性があります。
@@ -101,15 +101,11 @@ Mac上で一度 `bash build_mac.command` を実行すると、Pythonを同梱し
 
 ---
 
-## ソースからのセットアップ（初回のみ）
+## ソースからの起動
 
-### 1. Python
+WindowsとmacOSの準備・起動手順は[セットアップガイド](SETUP.md)にまとめています。
 
-[python.org](https://www.python.org/downloads/) からソースから起動する場合のみ Python 3.11〜3.13の64bit版をインストール
-（"Add python.exe to PATH" を必ずチェック）。Python 3.14は、固定している依存パッケージの
-Windows用バイナリが揃っていないため、BLITZ PULSE 1.0.0では未対応です。
-
-### 2. YouTube Data API v3 のセットアップ（YouTube自動検索を使う場合）
+## YouTubeの自動検索を使う場合
 
 自動検索には各自のAPIキーが必要です。URLの手動登録はキーなしでも利用できます。
 
@@ -118,39 +114,9 @@ Windows用バイナリが揃っていないため、BLITZ PULSE 1.0.0では未�
 3. 「APIとサービス」→「認証情報」→「認証情報を作成」→「APIキー」でキーを発行する。
 4. 発行したキーの「キーを制限」を開き、**「APIの制限」で YouTube Data API v3 のみを許可**する
    （他のGoogle APIには使わせない）。可能であれば「アプリケーションの制限」も自宅IP等に絞ると、より安全。
-5. 発行したキーを `.env`（後述）に `YOUTUBE_API_KEY=xxxxxxxx` として設定する。
+5. 発行したキーをデータ保存先の `.env` に `YOUTUBE_API_KEY=xxxxxxxx` として設定する。
 6. quotaは「APIとサービス」→「有効なAPIとサービス」→「YouTube Data API v3」→「割り当て」から確認できる
    （[既定の検索枠](https://developers.google.com/youtube/v3/determine_quota_cost)はプロジェクトごとに1日100回。実際の上限は管理画面で確認してください）。
-
-### 3. BLITZ PULSE本体のセットアップ
-
-1. 本フォルダで `setup.bat`（macOSは `setup.command`）をダブルクリック。以下を自動で行います。
-   macOSでは初回のみ、ターミナルで `chmod +x *.command && xattr -dr com.apple.quarantine .`
-   を一度実行してからになります（zipが実行権限を保持しないため）。
-   - venv 作成 (`.venv`) と `pip install -r requirements.txt`
-   - `config.yaml` が無ければ `config.example.yaml` からコピー
-   - `.env` が無ければ `.env.example` からコピー（**その後、必ず`.env`を編集してAPIキーを設定してください**）
-   - rekordboxデータベースへの接続確認（復号キーの取得はpyrekordboxが自動で行うため手動操作は不要）
-   - `videos/` `assets/` `output/` `data/` `logs/` フォルダ作成
-2. `.env` を開き、`YOUTUBE_API_KEY=` の後ろに手順2で発行したキーを貼り付けて保存。
-3. `videos/` フォルダに手持ちのアニメOP/ED・MV等のローカル動画を置きたい場合はここに配置
-   （ファイル名は `Artist - Title.mp4` のような形式を推奨。曖昧一致で照合します）。
-4. `assets/fallback.mp4` に、検索失敗時に流すループ用のVJ映像を1本用意してください（同梱していません）。
-5. rekordboxを一度起動し、DJコントローラーで少し曲を再生してから終了してください
-   （`master.db` が生成されていること、History機能が有効であることを確認するため）。
-
-## ソースからの起動
-
-`start.bat`（macOSは `start.command`）をダブルクリックするだけです。venv起動 → サーバー起動まで自動で行います。
-
-起動後：
-
-- OBSで「ブラウザ」ソースを追加し、URLに `http://localhost:8765/output` を指定（1920x1080）。
-  「ソースが非表示の間もアクティブに保つ」を有効にしてください。
-- 管理画面（任意）: ブラウザで `http://localhost:8765/admin` を開く。
-- 初回のみ、管理画面の **[▶ Enable BLITZ PULSE]** ボタンを一度押してください（ブラウザの自動再生ポリシー対策。
-  ミュート状態なので通常は不要ですが、環境によって必要になる場合があります）。
-- あとはrekordboxで普段通りDJするだけです。曲が変わると自動で映像も切り替わります。
 
 ## OBSシーン構成の例
 
@@ -205,7 +171,7 @@ Outputでエラー100、101、150が出た動画は、そのサーバーで10分
 
 ## 設定ファイル (`config.yaml`)
 
-主な項目は [config.example.yaml](./config.example.yaml) を参照してください。特に調整することが多い項目：
+主な項目は [config.example.yaml](../config.example.yaml) を参照してください。特に調整することが多い項目：
 
 | 項目 | 説明 |
 |---|---|

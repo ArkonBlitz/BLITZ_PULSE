@@ -48,12 +48,12 @@ class PortableBuildTests(unittest.TestCase):
         self.assertIn('$_.Extension -in @(".db", ".log", ".exe", ".dll")', script)
 
     def test_portable_readme_requires_no_python_setup(self):
-        readme = (ROOT / "Readme_Portable.txt").read_text(encoding="utf-8")
+        readme = (ROOT / "docs" / "Readme_Portable.txt").read_text(encoding="utf-8")
         self.assertIn("Python のインストールと setup.bat の実行は不要", readme)
         self.assertIn("BLITZ_PULSE.exe", readme)
 
     def test_portable_readme_explains_upgrading_in_place(self):
-        readme = (ROOT / "Readme_Portable.txt").read_text(encoding="utf-8")
+        readme = (ROOT / "docs" / "Readme_Portable.txt").read_text(encoding="utf-8")
         self.assertIn("上書き展開", readme)
         self.assertIn("mapping.json", readme)
 

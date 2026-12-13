@@ -19,7 +19,6 @@ id_ed25519
 
 # Local library, observation results, and user settings
 /data/*
-!/data/.gitkeep
 /mapping.json
 /blacklist.json
 *.db
@@ -36,9 +35,7 @@ id_ed25519
 
 # User media
 /videos/*
-!/videos/.gitkeep
 /assets/*
-!/assets/.gitkeep
 *.mp4
 *.mkv
 *.mov

@@ -118,7 +118,9 @@ def main() -> None:
     stage = work / name
     stage.mkdir()
     subprocess.run(["/usr/bin/ditto", str(bundle), str(stage / bundle.name)], check=True)
-    for name_to_copy in ("Readme_Mac_App.txt", "Readme_Master_Screen.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt"):
+    for guide in ("Readme_Mac_App.txt", "Readme_Master_Screen.txt"):
+        shutil.copy2(ROOT / "docs" / guide, stage / guide)
+    for name_to_copy in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt"):
         shutil.copy2(ROOT / name_to_copy, stage / name_to_copy)
     (stage / "build-info.json").write_text(json.dumps({
         "architecture": arch, "build_macos": platform.mac_ver()[0],

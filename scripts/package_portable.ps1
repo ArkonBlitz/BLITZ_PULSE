@@ -72,8 +72,9 @@ if ($analysisHits) {
 }
 
 Copy-Item (Join-Path $Built "*") -Destination $Stage -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $Root "docs/Readme_Portable.txt") -Destination $Stage
 foreach ($file in @(
-    "Readme_Portable.txt", "Readme.txt", "LICENSE", "THIRD_PARTY_NOTICES.md",
+    "LICENSE", "THIRD_PARTY_NOTICES.md",
     "requirements.txt", "config.example.yaml", ".env.example"
 )) {
     Copy-Item (Join-Path $Root $file) -Destination (Join-Path $Stage $file) -Force

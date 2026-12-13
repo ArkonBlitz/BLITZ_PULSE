@@ -59,19 +59,27 @@ New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 
 # --- 1) そのままコピーする単体ファイル（存在するもののみ） ---
 $files = @(
-    "Readme.txt",
-    "はじめにお読みください.md",
-    "README.md", "ARCHITECTURE.md", "REKORDBOX_BRIDGE_REPORT.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
+    "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
     "requirements.txt", "config.example.yaml", ".env.example",
     "setup.bat", "start.bat",
     "setup.command", "start.command", "build_mac.command", "mac_main.py",
-    "requirements-build.txt", "Readme_Mac_App.txt", "MAC_MASTER_REVIEW.md", "Readme_Master_Screen.txt",
+    "requirements-build.txt",
     ".gitignore"
 )
 foreach ($f in $files) {
     $src = Join-Path $Root $f
     if (Test-Path $src) { Copy-Item $src -Destination (Join-Path $Stage $f) }
     else { Write-Host "  (skip, not found) $f" -ForegroundColor DarkYellow }
+}
+
+# Only ship public guides and reference material, not internal working notes.
+$docs = Join-Path $Stage "docs"
+New-Item -ItemType Directory -Path $docs | Out-Null
+foreach ($guide in @(
+    "README.md", "SETUP.md", "ADVANCED.md", "ARCHITECTURE.md", "REKORDBOX_BRIDGE_REPORT.md",
+    "Readme_Portable.txt", "Readme_Mac_App.txt", "MAC_MASTER_REVIEW.md", "Readme_Master_Screen.txt"
+)) {
+    Copy-Item -LiteralPath (Join-Path $Root "docs/$guide") -Destination $docs
 }
 
 # --- 2) コード一式（__pycache__ を除いて再帰コピー） ---
@@ -206,12 +214,12 @@ Write-Host "`n[OK] 配布パッケージを作成しました:" -ForegroundColor
 Write-Host "   $Zip  ($sizeMB MB)"
 if ($Version -match 'AppBuild') {
     Write-Host "`nMacでビルドする方へ:" -ForegroundColor Cyan
-    Write-Host "  Readme_Mac_App.txt に従って準備し、bash build_mac.command を実行してください。"
+    Write-Host "  docs/Readme_Mac_App.txt に従って準備し、bash build_mac.command を実行してください。"
     Write-Host "  このZIPはビルド用ソースです。Mac上で生成された.appを実機確認して配布してください。"
     return
 }
 Write-Host "`n配布前チェック:" -ForegroundColor Cyan
-Write-Host "  1. 受け取った人は Readme.txt の手順でセットアップ"
+Write-Host "  1. 受け取った人は docs/SETUP.md の手順でセットアップ"
 Write-Host "  2. zip を展開して start.bat（Mac は start.command）で起動できることを別環境で確認"
 Write-Host "  3. 配布するのは今回生成した zip のみ。古い成果物が dist\ に残っていれば配布しない"
 Write-Host "`nMacのテスターへ伝えること:" -ForegroundColor Cyan

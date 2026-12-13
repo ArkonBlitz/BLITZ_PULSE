@@ -1,8 +1,8 @@
 # AGENTS.md — BLITZ PULSE / Rekordbox Bridge
 
 Read this before touching anything under `bridge/`, `scripts/observe_*`, or the
-packaging script. Detailed findings live in `REKORDBOX_BRIDGE_REPORT.md`;
-the current task list lives in `HANDOFF.md`.
+packaging script. Detailed findings live in `docs/REKORDBOX_BRIDGE_REPORT.md`;
+the current task list lives in `docs/HANDOFF.md`.
 
 ## Absolute rules (clean room)
 
@@ -33,7 +33,7 @@ preferences:
    PLAY / MASTER to each be verified before any layout could be validated. That
    became impossible to satisfy rather than merely demanding: track identity is
    **not reachable from memory at all** — six independent routes were tested and
-   closed (`REKORDBOX_BRIDGE_REPORT.md` §4.11) — so a rule written that way would
+   closed (`docs/REKORDBOX_BRIDGE_REPORT.md` §4.11) — so a rule written that way would
    have kept a fully verified MASTER capability permanently switched off. The
    scope moved to what a layout claims; the prohibition on claiming the
    unverified did not weaken.
@@ -145,7 +145,7 @@ before claiming a structure has been found.
   nearby lookalike was not a deck. Only a block selected by the MASTER-pointer
   majority may earn a deck number.
 
-See `REKORDBOX_BRIDGE_REPORT.md` §4.3 for why each is wrong.
+See `docs/REKORDBOX_BRIDGE_REPORT.md` §4.3 for why each is wrong.
 
 ## Ruled out — do not re-explore
 
