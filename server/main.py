@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -11,7 +10,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from server.config import AppConfig, RESOURCE_ROOT, load_config
-from server.detection.apple_collection import AppleAccess
 from server.detection.base import TrackInfo
 from server.detection.manager import DetectionManager
 from server.logging_setup import get_logger, setup_logging
@@ -27,6 +25,7 @@ from server.nowplaying_writer import NowPlayingWriter
 from server.open_pages import open_pages_in_background
 from server.paths import ensure_data_folders
 from server.realtime.bridge_client import BridgeClient
+from server.realtime.fx_clock import run_fx_clock
 from server.realtime.deck_manager import DeckStateManager
 from server.state import AppState
 from server.web.routes_admin import router as admin_router
@@ -40,6 +39,11 @@ _toggle_label = ["A", "B"]
 def build_app(config: AppConfig) -> FastAPI:
     ensure_data_folders()
     state = AppState()
+    if config.bridge.auto_left_deck in (1, 2):
+        state.auto_left_deck = config.bridge.auto_left_deck
+        state.read_apple_titles = config.bridge.read_master_buttons and config.bridge.read_apple_titles
+        state.flx4_swapped = state.auto_left_deck == 2
+        state.side_lock = "pending"
     mapping = MappingStore(config)
     local_index = LocalVideoIndex(config)
     cache = CacheDB(config)
@@ -56,6 +60,9 @@ def build_app(config: AppConfig) -> FastAPI:
         log.info("Player %s Loading (%s): %s", label, action, source.label)
 
         state.current_source = source
+        state.normalized_key = None
+        state.manual = action == "Manual fallback"
+        state.manual_output = False
         state.candidates = candidates
         state.status = "ready"
 
@@ -63,7 +70,7 @@ def build_app(config: AppConfig) -> FastAPI:
         await state.broadcast(
             {
                 "type": "play",
-                "manual": action == "Manual fallback",
+                "manual": state.manual,
                 "source": {
                     "kind": source.kind,
                     "play_url": source.play_url,
@@ -77,22 +84,27 @@ def build_app(config: AppConfig) -> FastAPI:
         log.info("Crossfade -> %s", label)
         await state.broadcast_state()
 
-    async def on_track_change(track: TrackInfo) -> None:
+    async def on_track_change(track: TrackInfo, generation: int | None = None) -> None:
+        if generation is None:
+            generation = deck_manager.stop_generation
+        elif generation != deck_manager.stop_generation:
+            return
         state.current_track = track
         state.status = "searching"
-        await state.broadcast_state()
         nowplaying_writer.write(track)
+        await state.broadcast_state()
 
         try:
             source, candidates = await resolver.resolve(track)
-            state.last_youtube_error = None
+            error = None
         except Exception as exc:  # noqa: BLE001 - never let a search failure kill playback
             log.exception("resolve() failed, using fallback")
-            state.last_youtube_error = str(exc)
+            error = str(exc)
             source, candidates = resolver.fallback_source(), []
 
-        if state.current_track is not track:
+        if state.current_track is not track or generation != deck_manager.stop_generation:
             return
+        state.last_youtube_error = error
         state.last_cache_result = resolver.last_lookup_source
         await apply_source(source, candidates, "auto")
 
@@ -104,7 +116,7 @@ def build_app(config: AppConfig) -> FastAPI:
     background: set[asyncio.Task] = set()
 
     def spawn_track_change(track: TrackInfo) -> None:
-        task = asyncio.create_task(on_track_change(track))
+        task = asyncio.create_task(on_track_change(track, deck_manager.stop_generation))
         background.add(task)
         task.add_done_callback(background.discard)
 
@@ -129,7 +141,12 @@ def build_app(config: AppConfig) -> FastAPI:
         if track_key(track.artist, track.title) != track_key(state.current_track.artist, state.current_track.title):
             return  # a different song is already playing; nothing to repair
         log.info("self-healing invalidated cache entry for currently playing track")
+        current = state.current_track
+        generation = deck_manager.stop_generation
         source, candidates = await resolver.resolve(track)
+        if (state.current_track is not current or state.status == "stopped"
+                or generation != deck_manager.stop_generation):
+            return
         await apply_source(source, candidates, "self-heal")
 
     async def on_recent_tracks_change(tracks: list[TrackInfo]) -> None:
@@ -147,6 +164,13 @@ def build_app(config: AppConfig) -> FastAPI:
         provider: str | None,
         rekordbox_version: str | None,
     ) -> None:
+        if not connected:
+            state.deck_link_ready = False
+            state.deck_link_detected_count = 0
+            state.link_last_packet_ms = None
+            state.tempo_master_deck = state.audible_deck = None
+            if state.auto_left_deck:
+                state.side_lock = "pending"
         state.link_connected = connected
         state.connection_state = connection_state
         state.provider = provider
@@ -162,6 +186,16 @@ def build_app(config: AppConfig) -> FastAPI:
             # A loaded track still waiting for a deck. Carried on every event so
             # the admin page shows it appear and disappear as it happens.
             state.prepared_track = event["prepared_track"]
+        if event_type == "bridge_snapshot":
+            # A new Bridge can start with empty decks. Retire stale playback
+            # before a fresh lock can reveal the previous session's video.
+            decks = event.get("decks") or {}
+            for raw_deck, old in list(state.decks.items()):
+                if (old.get("title") or old.get("playing")) and not (decks.get(str(raw_deck)) or {}).get("track"):
+                    await deck_manager.on_play_state(int(raw_deck), False)
+                    await deck_manager.on_deck_track_cleared(int(raw_deck))
+        if "side_lock" in event:
+            state.side_lock = event["side_lock"]
         if "deck_link_ready" in event:
             state.deck_link_expected = bool(event.get("deck_link_expected"))
             state.deck_link_ready = bool(event.get("deck_link_ready"))
@@ -226,7 +260,12 @@ def build_app(config: AppConfig) -> FastAPI:
             await state.broadcast_state()
             return
 
-        if event_type == "deck_track_loaded":
+        if event_type == "apple_track_detected":
+            track = event["track"]
+            await deck_manager.on_identity_track(
+                track["artist"], track["title"], source=event["identity_source"]
+            )
+        elif event_type == "deck_track_loaded":
             track = event.get("track") or {}
             await deck_manager.on_deck_track(
                 int(event["deck"]),
@@ -352,13 +391,17 @@ def build_app(config: AppConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await cache.init()
+        if state.auto_left_deck:
+            # Keep the same MIDI input through OBS reloads and the gap between
+            # the startup pairing client and the first output connection.
+            from server.realtime.flx4 import FaderInput
+            app.state.ctx.faders = FaderInput()
+            app.state.ctx.faders.users += 1
+            app.state.ctx.faders.poll()
         if bridge_client is not None:
             await bridge_client.start()
+        fx_clock = asyncio.create_task(run_fx_clock(state, config.realtime.bridge_url))
         task = asyncio.create_task(detection_manager.run())
-        apple_task = None
-        if (sys.platform == "win32" and bridge_client is not None
-                and config.rekordbox.detection_method != "none"):
-            apple_task = asyncio.create_task(AppleAccess().run(deck_manager.on_identity_track))
         # Printed here rather than only in start.bat: by the time the server is
         # ready the startup banner has scrolled away behind the log lines, and
         # the OBS address is the one thing needed before a set can begin.
@@ -375,14 +418,18 @@ def build_app(config: AppConfig) -> FastAPI:
             # source, so without a file behind it the page would be pointed at a
             # 404 and stay just as black, only harder to explain.
             await apply_source(resolver.fallback_source(), [], "idle fallback")
-        yield
-        if apple_task is not None:
-            apple_task.cancel()
-            await asyncio.gather(apple_task, return_exceptions=True)
-        detection_manager.stop()
-        if bridge_client is not None:
-            await bridge_client.stop()
-        task.cancel()
+        try:
+            yield
+        finally:
+            if state.auto_left_deck:
+                app.state.ctx.faders.users -= 1
+                app.state.ctx.faders.close()
+            fx_clock.cancel()
+            await asyncio.gather(fx_clock, return_exceptions=True)
+            detection_manager.stop()
+            if bridge_client is not None:
+                await bridge_client.stop()
+            task.cancel()
 
     app = FastAPI(lifespan=lifespan)
 

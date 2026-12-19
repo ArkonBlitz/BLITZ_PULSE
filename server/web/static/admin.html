@@ -200,13 +200,16 @@
     .form-row button { width: 100%; }
     :is(ul#premap-candidates, #detected-tracks ul) li, ul#mappings li { align-items: flex-start; flex-direction: column; }
   }
+  .fx-range { display:grid; grid-template-columns: 5em 1fr 4em; align-items:center; gap:10px; margin:16px 0; }
+  .fx-range output { text-align:right; font-variant-numeric:tabular-nums; color:var(--accent); }
+  #fx-bank button { flex:1; white-space:nowrap; min-height:44px; }
 </style>
 </head>
 <body>
 <dialog id="recognition-complete" class="recognition-dialog">
   <div class="recognition-body">
     <h2 class="recognition-title">Deckの認識が完了しました</h2>
-    <p class="recognition-text">Deck 1・2の両方を確認できました。これからロードした曲を表示します。<br />起動前から載っている曲は、もう一度ロードすると認識されます。</p>
+    <p class="recognition-text">2台の再生位置を検出しました。実機の左右はまだ保証されません。<br />左をMASTERにして、管理画面の内部Deck 1にMASTERが付くか確認してください。逆なら「Deck番号の登録」で補正できます。</p>
     <form method="dialog"><button class="primary" autofocus>閉じる</button></form>
   </div>
 </dialog>
@@ -220,6 +223,7 @@
         <a href="/static/screen-master.html" target="_blank" rel="noopener">MASTER画面テスト（試作）</a>
         <a href="#now-playing-card" data-jump-target="now-playing-card">再生中</a>
         <a href="#deck-status-card" data-jump-target="deck-status-card">Deck</a>
+        <a href="#live-fx">LIVE FX</a>
         <a href="#local-folder-card" data-jump-target="local-folder-card">ローカル映像</a>
         <a href="#premap-card" data-jump-target="premap-card">マッピング</a>
         <a href="#registered-mappings" data-jump-target="registered-mappings">登録済み</a>
@@ -249,14 +253,19 @@
     <section class="card" id="deck-status-card">
       <div class="section-head"><div><h2>Deck</h2><div class="hint">初期認識中でも曲を割り当てられます。起動前にLOADしたApple Music曲はマッピングから選べます。</div></div></div>
       <div class="btn-row">
+        <button id="deck-bind-left" onclick="calibrateMasterDeck(1)" disabled>今のMASTERをDeck 1に登録</button>
         <button id="flx4-swap">FLX4 左右入替</button>
         <span class="hint" id="flx4-order" role="status"></span>
       </div>
-      <p class="hint">左右入替は通常の ?mix=flx4 に即時反映されます。decks指定のURLは固定です。「今すぐ出力」は次のフェーダー操作か映像切替まで有効です。両方0%では待機します。</p>
+      <p class="hint" id="side-status" role="status">開演前に実機の左をMASTERにしてDeck 1に登録します。右の登録は不要です。左右入替は通常の ?mix=flx4 に即時反映されます。decks指定のURLは固定です。「今すぐ出力」は次のフェーダー操作か映像切替まで有効です。両方0%では待機します。</p>
       <div id="deck-discovering" class="deck" hidden>
         <div class="deck-head"><span class="deck-chip">認識中</span></div>
         <div class="deck-track"><span id="deck-discovering-title">rekordboxのDeckを確認しています</span> <span id="deck-discovering-elapsed"></span></div>
         <div class="deck-video" id="deck-discovering-help">最初の探索には30秒ほどかかる場合があります。</div>
+      </div>
+      <div id="fader-start" class="deck" hidden>
+        <div class="deck-track" id="fader-progress"></div>
+        <div class="deck-video" id="fader-help" role="status"></div>
       </div>
       <div class="grid-2" id="deck-panel">
         <article class="deck">
@@ -282,7 +291,9 @@
           </div>
         </article>
       </div>
-      <div id="detected-tracks" hidden></div>
+      <details id="manual-placement" class="sub-collapse" hidden>
+        <summary id="manual-placement-label">手動補正</summary>
+        <div id="detected-tracks" hidden></div>
       <div id="prepared" class="deck" hidden>
         <div class="deck-head"><span class="deck-chip">Deck判定待ち</span></div>
         <div class="deck-track" id="prepared-track">-</div>
@@ -290,6 +301,66 @@
         <div class="btn-row" id="prepared-place" hidden><button class="primary" onclick="placeWaitingTrack('1')">Deck 1にいる</button><button class="primary" onclick="placeWaitingTrack('2')">Deck 2にいる</button></div>
         <div class="btn-row"><button onclick="searchPreparedTrack()">動画を検索</button></div>
       </div>
+      </details>
+    </section>
+    <section class="card" id="live-fx">
+      <div class="section-head">
+        <div><h2>LIVE FX</h2><div class="hint">ローカル映像・生成映像に適用 · 曲が切り替わっても維持されます</div></div>
+        <button id="fx-clear" class="danger">すべて解除</button>
+      </div>
+      <div class="btn-row">
+        <label for="fx-visual">生成映像</label>
+        <select id="fx-visual">
+          <option value="off">OFF</option><option value="random">曲ごとにランダム</option><option value="spectrum">オーディオスペクトラム</option>
+          <option value="tunnel">3Dトンネル</option><option value="laser">レーザー</option>
+          <option value="kaleido">万華鏡</option><option value="particles">ネオンパーティクル</option>
+          <option value="shader">シェーダーアート</option>
+        </select>
+        <span id="fx-picked" class="hint"></span>
+        <select id="fx-visual-mode" aria-label="生成映像を使う場面">
+          <option value="missing">動画がない曲だけ</option><option value="always">再生中は常に</option>
+          <option value="overlay">動画に重ねる</option>
+        </select>
+      </div>
+      <div id="fx-visual-options" hidden>
+        <label class="fx-range">生成の濃さ<input id="fx-visual-opacity" type="range" min="0" max="100"><output id="fx-visual-opacity-val"></output></label>
+        <div class="hint">ローカル動画に光を重ねます。動画がない曲では生成映像を単独で表示します。</div>
+      </div>
+      <div class="hint" style="margin:8px 0 14px">生成映像を選ぶと同期なしの場合はrekordbox同期に切り替わります。スペクトラムはPCの出力音を端末内で解析します。</div>
+      <div class="btn-row" style="margin-bottom:10px">
+        <label for="fx-target">FXの対象</label>
+        <select id="fx-target">
+          <option value="both">動画と生成映像の両方</option>
+          <option value="generated">生成映像のみ</option>
+          <option value="video">動画のみ</option>
+        </select>
+      </div>
+      <div class="btn-row" id="fx-bank">
+        <button data-effect="off">OFF</button><button data-effect="glitch">Glitch</button>
+        <button data-effect="rgb">RGB Shift</button><button data-effect="zoom">Zoom</button>
+        <button data-effect="vhs">VHS</button>
+      </div>
+      <div class="btn-row" style="margin-top:12px">
+        <select id="fx-sync" aria-label="BPM同期"><option value="off">同期なし</option><option value="deck">rekordbox同期</option><option value="manual">手動BPM</option></select>
+        <select id="fx-interval" aria-label="発動間隔">
+          <option value="1">1拍</option><option value="2">2拍</option><option value="4">4拍</option>
+          <option value="8">8拍</option><option value="16">16拍</option><option value="32">32拍</option>
+        </select>
+        <button id="fx-auto" aria-pressed="false">自動FX</button>
+        <label>BPM <input id="fx-bpm" type="number" min="40" max="300" step="0.01" style="width:6em"></label>
+        <button id="fx-tap">TAP</button>
+      </div>
+      <div class="hint" id="fx-tempo"></div>
+      <label class="fx-range">強度<input id="fx-strength" type="range" min="0" max="100"><output id="fx-strength-val"></output></label>
+      <div class="btn-row">
+        <label for="fx-overlay">重ねる素材</label>
+        <select id="fx-overlay" style="flex:1"><option value="">なし</option></select>
+        <button id="fx-refresh">一覧更新</button>
+      </div>
+      <label class="fx-range">不透明度<input id="fx-opacity" type="range" min="0" max="100"><output id="fx-opacity-val"></output></label>
+      <div class="hint">透過WebM・PNG・GIFを次のフォルダに置き、一覧を更新してください。</div>
+      <div class="hint" style="overflow-wrap:anywhere" id="fx-path"></div>
+      <div id="fx-error" role="alert" style="color:var(--red)"></div>
     </section>
     <section class="card" id="local-folder-card">
       <div class="section-head"><div><h2>ローカル映像</h2><div class="hint">映像フォルダと動画一覧</div></div></div>
@@ -350,7 +421,10 @@
       <summary><h2>設定とトラブル対応</h2></summary>
       <div class="settings-grid">
         <section class="settings-block" id="deck-calibration">
-          <h3>Deck番号の登録</h3><p>rekordboxで対象DeckをMASTERにしてから登録します。</p>
+          <h3>Deck番号の登録</h3>
+          <p id="calibration-master" role="status">MASTERを確認中</p>
+          <p>開演前に、rekordboxで左のDeck 1をMASTERにし、表示が落ち着いたら「DECK 1」を一度押します。2台なら右は自動でDeck 2になります。右へMASTERを切り替えて表示を確認してください。</p>
+          <p>同じMASTERのまま「DECK 2」を押すと左右が逆になります。再起動後は再確認してください。</p>
           <div class="btn-row"><button onclick="calibrateMasterDeck(1)">DECK 1</button><button onclick="calibrateMasterDeck(2)">DECK 2</button><button onclick="calibrateMasterDeck(3)">DECK 3</button><button onclick="calibrateMasterDeck(4)">DECK 4</button></div>
         </section>
         <section class="settings-block" id="output-controls">
@@ -397,7 +471,7 @@
   </main>
 </div>
 <script src="/static/niconico.js?v=20261213-3"></script>
-<script src="/static/fader_mix.js?v=20261214-3"></script>
+<script src="/static/fader_mix.js?v=20261214-10"></script>
 <dialog id="yt-check" aria-labelledby="yt-check-title">
   <h2 id="yt-check-title">動画の再生確認</h2>
   <p id="yt-track" class="hint"></p>
@@ -406,6 +480,7 @@
   <div class="btn-row"><button id="yt-cancel">キャンセル</button><button id="yt-retry" class="primary" hidden>再試行</button></div>
 </dialog>
 <script src="/static/youtube_preview.js?v=20261213-3"></script>
-<script src="/static/admin.js?v=20261214-3"></script>
+<script src="/static/fx_admin.js?v=visuals-3"></script>
+<script src="/static/admin.js?v=20261214-13"></script>
 </body>
 </html>

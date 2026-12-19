@@ -41,6 +41,7 @@
   let ghostOpacity = 0.15;
   let ghostMaxMs = 45000;
   let ghostKey = null;
+  let requestedGhost;
   let ghostTimer = null;
 
   // YouTube's title/branding overlays cannot be removed — no player parameter
@@ -63,9 +64,26 @@
   // now measured in seconds, and it is spent behind the outgoing video.
   const PLAY_SETTLE_MS = 220;
 
-  let ytApiReadyResolve;
-  const ytApiReady = new Promise((resolve) => { ytApiReadyResolve = resolve; });
-  window.onYouTubeIframeAPIReady = () => ytApiReadyResolve();
+  let ytLoaded = !!window.YT?.Player;
+  const ytWaiters = new Set();
+  window.onYouTubeIframeAPIReady = () => {
+    ytLoaded = true;
+    for (const finish of ytWaiters) finish();
+  };
+
+  function waitForYouTube(entry) {
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        ytWaiters.delete(finish);
+        entry.release = null;
+        resolve();
+      };
+      const timer = setTimeout(finish, 6000);
+      entry.release = finish;
+      ytWaiters.add(finish);
+    });
+  }
 
   function disableCaptions(player) {
     // Official IFrame Player API module controls (loadModule/unloadModule/setOption are part of
@@ -126,7 +144,7 @@
   async function prepare(key, source) {
     const existing = prepared.get(key);
     if (existing) {
-      if (existing.srcId === sourceId(source)) return existing;
+      if (existing.srcId === sourceId(source) && !existing.failed) return existing;
       // Same track, different video. A hidden layer can simply be rebuilt; the
       // visible one is left alone here and swapped by activate(), which has a
       // replacement to fade to.
@@ -157,7 +175,13 @@
     prepared.set(key, entry);
     console.log(`[blitzpulse] preload start: ${key} (${source.kind})`, Date.now());
 
-    if (source.kind === "niconico") {
+    if (source.kind === "generated") {
+      const dispose = window.visuals.attach(fgWrap);
+      const releaseFX = window.liveFX.attach(container, true);
+      entry.release = () => { dispose(); releaseFX(); };
+      entry.ready = true;
+      entry.readyPromise = Promise.resolve();
+    } else if (source.kind === "niconico") {
       let ready, started;
       entry.readyPromise = new Promise(resolve => { ready = resolve; });
       entry.started = new Promise(resolve => { started = resolve; });
@@ -179,8 +203,14 @@
       } catch { error(); }
     } else if (source.kind === "youtube") {
       entry.readyPromise = (async () => {
-        await ytApiReady;
+        if (!ytLoaded) await waitForYouTube(entry);
         if (prepared.get(key) !== entry) return;
+        if (!ytLoaded) {
+          entry.failed = true;
+          report("YouTube API load timed out");
+          if (!activating.has(key)) destroyEntry(key);
+          return;
+        }
         const div = document.createElement("div");
         div.id = `yt_${Math.random().toString(36).slice(2)}`;
         fgWrap.appendChild(div);
@@ -302,6 +332,7 @@
         });
         fgWrap.appendChild(video);
         entry.videoEl = video;
+        if (source.kind === "local") entry.release = window.liveFX.attach(container);
         await new Promise((resolve) => {
           video.addEventListener("canplaythrough", () => resolve(), { once: true });
           setTimeout(resolve, 5000);
@@ -446,7 +477,8 @@
       old.container.style.transitionDuration = `${fade}ms`;
       old.container.style.transitionTimingFunction = "linear";
       old.container.classList.remove("active");
-      if (ghostOpacity > 0 && key !== "__idle__") {
+      if (ghostOpacity > 0 && key !== "__idle__" && old.kind !== "generated" && entry.kind !== "generated"
+          && (requestedGhost === undefined || requestedGhost === oldKey)) {
         // Leave a trace of the outgoing video. Its deck is still playing, so
         // the audience is hearing both songs; the picture says so too. Released
         // when the server reports that deck stopping, or when the cap expires.
@@ -455,7 +487,9 @@
         clearTimeout(ghostTimer);
         ghostTimer = setTimeout(() => dropGhost(), ghostMaxMs);
       } else {
-        setTimeout(() => destroyEntry(oldKey), fade + 300);
+        setTimeout(() => {
+          if (oldKey !== activeKey && prepared.get(oldKey) === old) destroyEntry(oldKey);
+        }, fade + 300);
       }
     }
     const took = Math.round(performance.now() - t0);
@@ -517,23 +551,65 @@
     } catch (e) { report(`could not restart video: ${key}`); }
   }
 
+  let lastSource = null, music = false, generated = false, stopped = false;
+  function syncFX(value) {
+    window.visuals.sync(value);
+    window.liveFX.sync(value);
+  }
+  function choose(msg, fade) {
+    lastSource = msg;
+    requestedGhost = msg.ghost_key;
+    const selected = window.visuals.select(msg.source,
+      music && !stopped && !msg.manual && !msg.manual_output);
+    generated = selected?.kind === "generated";
+    if (selected) return activate(generated ? "__visual__" : keyOf(msg), selected, fade);
+    stopAll();
+  }
   function handleMessage(msg) {
+    if (msg.type === "fx_clock") {
+      window.visuals.clock(msg);
+      return window.liveFX.clock(msg);
+    }
+    if (msg.live_fx) syncFX(msg.live_fx);
     if (faderMix) return faderMix(msg);
+    // A reconnected output may have missed the original stop command.
+    if (msg.type === "stop" || (msg.type === "state" && msg.status === "stopped")) {
+      stopped = true; generated = false; lastSource = null;
+      stopAll();
+      return;
+    }
+    if (msg.type === "state" || msg.type === "live_fx") {
+      if (msg.type === "state") {
+        stopped = false;
+        music = Object.values(msg.decks || {}).some(d => d.playing)
+          || (!msg.deck_link_expected && !!msg.track && msg.status === "ready");
+        if (!lastSource) lastSource = msg;
+      }
+      if (!stopped && lastSource) {
+        // Hold the generated picture during the normal stop grace period.
+        // Do not briefly expose the hidden video while waiting for idle fallback.
+        const hold = generated && !music && lastSource.source && lastSource.source.kind !== "fallback";
+        const next = window.visuals.select(lastSource.source,
+          (music || hold) && !lastSource.manual && !lastSource.manual_output);
+        if ((next?.kind === "generated") !== generated) choose(lastSource, 200);
+      }
+      return;
+    }
     if (msg.type === "preload" && msg.source) {
       prepare(keyOf(msg), msg.source);
-    } else if (msg.type === "switch" && msg.source) {
-      activate(keyOf(msg), msg.source, msg.crossfade_ms);
-    } else if (msg.type === "play" && msg.source) {
-      activate(keyOf(msg), msg.source, msg.crossfade_ms);
+    } else if ((msg.type === "switch" || msg.type === "play") && msg.source) {
+      if (msg.key === "__idle__") music = false;
+      choose(msg, msg.crossfade_ms);
     } else if (msg.type === "restart") {
       restartFromBeginning(msg.key, msg.source);
     } else if (msg.type === "release") {
       // That deck has stopped: the two songs are no longer both playing, so
       // the trace of the outgoing video goes with it.
+      // The outgoing deck may stop while the new player is buffering.
+      if (!msg.key || msg.key === requestedGhost) requestedGhost = null;
       if (!msg.key || msg.key === ghostKey) dropGhost();
-    } else if (msg.type === "stop") {
-      stopAll();
     } else if (msg.type === "enable") {
+      stopped = false;
       retryPlayback();
     } else if (msg.type === "config") {
       if (typeof msg.crossfade_ms === "number") defaultFadeMs = msg.crossfade_ms;
@@ -554,7 +630,12 @@
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     socket = ws;
     ws.onmessage = (evt) => handleMessage(JSON.parse(evt.data));
-    ws.onclose = () => { if (socket === ws) socket = null; setTimeout(connect, 2000); };
+    ws.onclose = () => {
+      if (socket !== ws) return;
+      socket = null;
+      if (faderMix) faderMix({type: "link-lost"});
+      setTimeout(connect, 2000);
+    };
     ws.onerror = () => ws.close();
   }
 
@@ -580,7 +661,7 @@
     if (new URLSearchParams(location.search).get("mix") === "flx4") {
       const pair = new URLSearchParams(location.search).get("decks");
       const slots = /^[1-4],[1-4]$/.test(pair) && pair[0] !== pair[2] ? pair.split(",") : null;
-      faderMix = createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots });
+      faderMix = createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots, selectVisual:window.visuals.select });
       watchFaders(faderMix, true);
       connect();
       document.addEventListener("click", () => faderMix({ type: "enable" }));
@@ -590,8 +671,13 @@
     try {
       const res = await fetch("/api/state");
       const st = await res.json();
+      if (st.live_fx) syncFX(st.live_fx);
+      music = Object.values(st.decks || {}).some(d => d.playing)
+        || (!st.deck_link_expected && !!st.track && st.status === "ready");
+      stopped = st.status === "stopped";
       // Restore current video instantly after an OBS browser-source reload (シーン切替等).
-      if (st.source) await activate(keyOf({ source: st.source }), st.source, 0);
+      // A stalled player must never hold up the control socket below.
+      if (!stopped) choose(st, 0)?.catch(e => report("restore failed: " + e.message));
       // Re-warm pending deck preloads too.
       for (const deck of Object.values(st.decks || {})) {
         if (deck && deck.ready && deck.source_kind && deck.preload_source) {

@@ -10,9 +10,12 @@ from fastapi.responses import FileResponse
 
 from server.logging_setup import get_logger
 from server.realtime.flx4 import FaderInput
+from server.web.spectrum import router as spectrum_router
 
 log = get_logger("web.output")
+
 router = APIRouter()
+router.include_router(spectrum_router)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -52,6 +55,7 @@ async def fader_socket(ws: WebSocket):
     reader.users += 1
     previous = None
     last_sent = 0.0
+    last_play = reader.play_sequence
     try:
         if ws.query_params.get("output") == "1":
             idle = ctx.resolver.fallback_source()
@@ -60,6 +64,11 @@ async def fader_socket(ws: WebSocket):
             }})
         while True:
             reader.poll()
+            if ws.query_params.get("pair") == "1":
+                for at, side, sequence in tuple(reader.play_presses):
+                    if sequence > last_play:
+                        last_play = sequence
+                        await ws.send_json({"type": "physical-play", "at": at, "side": side})
             current = (reader.status, *reader.levels)
             now = time.monotonic()
             if current != previous or now - last_sent >= 1:
@@ -95,7 +104,10 @@ async def websocket_endpoint(ws: WebSocket):
                 _json(
                     {
                         "type": "play",
+                        "key": snapshot.get("key"),
                         "source": snapshot["source"],
+                        "manual": snapshot.get("manual", False),
+                        "manual_output": snapshot.get("manual_output", False),
                         # No fade: there is nothing to fade from on a fresh page.
                         "crossfade_ms": 0,
                     }

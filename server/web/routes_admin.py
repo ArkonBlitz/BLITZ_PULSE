@@ -27,9 +27,11 @@ from server.matching.youtube_search import (
     search_candidates,
 )
 from server.models import Candidate
+from server.web.live_fx import router as fx_router
 
 log = get_logger("web.admin")
 router = APIRouter()
+router.include_router(fx_router)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -173,9 +175,10 @@ async def api_select(body: SelectRequest, request: Request):
         raise HTTPException(400, "no track currently detected")
 
     track = state.current_track
+    generation = ctx.deck_manager.stop_generation
     _check_video_id(ctx, body.video_id)
     await _validate_selection(ctx, body.video_id, body.playback_checked_id)
-    if state.current_track is not track:
+    if state.current_track is not track or generation != ctx.deck_manager.stop_generation:
         raise HTTPException(409, "再生曲が変わりました。選び直してください。")
     candidate = next((c for c in state.candidates if c.video_id == body.video_id), None)
     if candidate is None:
@@ -183,7 +186,9 @@ async def api_select(body: SelectRequest, request: Request):
             video_id=body.video_id, title=body.video_id, channel="", channel_id=None, score=0
         )
 
-    source = await ctx.resolver.confirm_choice(state.current_track, candidate, body.save_mapping)
+    source = await ctx.resolver.confirm_choice(track, candidate, body.save_mapping)
+    if state.current_track is not track or generation != ctx.deck_manager.stop_generation:
+        return {"ok": True, "applied": False}
     await ctx.apply_source(source, state.candidates, "Manual select")
     return {"ok": True}
 
@@ -195,12 +200,17 @@ async def api_research(request: Request):
     if state.current_track is None:
         raise HTTPException(400, "no track currently detected")
 
+    track = state.current_track
+    generation = ctx.deck_manager.stop_generation
     try:
-        source, candidates = await ctx.resolver.force_search(state.current_track)
+        source, candidates = await ctx.resolver.force_search(track)
     except SearchUnavailable as exc:
-        state.last_youtube_error = str(exc)
-        await state.broadcast_state()
+        if state.current_track is track and generation == ctx.deck_manager.stop_generation:
+            state.last_youtube_error = str(exc)
+            await state.broadcast_state()
         raise HTTPException(503, str(exc)) from exc
+    if state.current_track is not track or generation != ctx.deck_manager.stop_generation:
+        return {"ok": True, "applied": False}
     state.last_youtube_error = None
     await ctx.apply_source(source, candidates, "Manual re-search")
     return {"ok": True}
@@ -255,8 +265,7 @@ async def api_fallback(request: Request):
 @router.post("/api/stop")
 async def api_stop(request: Request):
     ctx = request.app.state.ctx
-    ctx.state.current_source = None
-    ctx.state.status = "stopped"
+    ctx.deck_manager.stop_output()
     await ctx.state.broadcast({"type": "stop"})
     await ctx.state.broadcast_state()
     return {"ok": True}
@@ -292,10 +301,12 @@ async def api_swap_decks(request: Request):
 
 
 @router.post("/api/decks/calibrate/{deck}")
-async def api_calibrate_deck(request: Request, deck: int):
+async def api_calibrate_deck(request: Request, deck: int, expected: int | None = None):
     """Forward explicit current-MASTER deck numbering to the bridge."""
     bridge = request.app.state.ctx.config.bridge
     url = f"http://{bridge.host}:{bridge.port}/api/decks/calibrate/{deck}"
+    if expected is not None:
+        url += f"?expected={expected}"
 
     def call() -> dict:
         payload = urllib.request.Request(url, data=b"", method="POST")
@@ -306,6 +317,10 @@ async def api_calibrate_deck(request: Request, deck: int):
         return await asyncio.to_thread(call)
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(detail).get("detail", detail)
+        except ValueError:
+            pass
         raise HTTPException(error.code, detail) from error
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as error:
         raise HTTPException(503, f"Rekordbox Bridgeに接続できません: {error}") from error
@@ -540,12 +555,16 @@ async def api_select_local(body: SelectLocalRequest, request: Request):
     if directory not in full_path.parents or not full_path.exists():
         raise HTTPException(404, "local file not found")
 
-    await ctx.cache.upsert_local(state.current_track.artist, state.current_track.title, str(full_path))
+    track = state.current_track
+    generation = ctx.deck_manager.stop_generation
+    await ctx.cache.upsert_local(track.artist, track.title, str(full_path))
     if body.save_mapping:
         ctx.mapping.set(
-            state.current_track.artist, state.current_track.title,
+            track.artist, track.title,
             {"type": "local", "path": body.path},
         )
+    if state.current_track is not track or generation != ctx.deck_manager.stop_generation:
+        return {"ok": True, "applied": False}
     source = ctx.resolver.local_source(full_path)
     await ctx.apply_source(source, state.candidates, "Manual local select")
     return {"ok": True}
@@ -725,6 +744,7 @@ class AddMappingRequest(BaseModel):
 @router.post("/api/mapping")
 async def api_add_mapping(body: AddMappingRequest, request: Request):
     ctx = request.app.state.ctx
+    generation = ctx.deck_manager.stop_generation
     artist, title = body.artist.strip(), body.title.strip()
     if not artist and not title:
         raise HTTPException(400, "ArtistかTitleを入力してください")
@@ -749,9 +769,12 @@ async def api_add_mapping(body: AddMappingRequest, request: Request):
 
     ctx.mapping.set(artist, title, entry)
     key = track_key(artist, title)
+    if generation != ctx.deck_manager.stop_generation:
+        return {"ok": True, "key": key, "reresolved": False, "applied": False}
     # すでにデッキにロード済みの曲なら、その場でプリロードし直して反映する
     reresolved, switching = await ctx.deck_manager.reresolve_key(key, registered=True)
-    applied = switching or await _show_now_if_current(ctx, key)
+    applied = generation == ctx.deck_manager.stop_generation and (
+        switching or await _show_now_if_current(ctx, key))
     return {"ok": True, "key": key, "reresolved": reresolved, "applied": applied}
 
 
@@ -770,7 +793,10 @@ async def _show_now_if_current(ctx, key: str) -> bool:
     current = ctx.state.current_track
     if current is None or track_key(current.artist, current.title) != key:
         return False
+    generation = ctx.deck_manager.stop_generation
     source, candidates = await ctx.resolver.resolve(current)
+    if ctx.state.current_track is not current or generation != ctx.deck_manager.stop_generation:
+        return False
     await ctx.apply_source(source, candidates, "Manual mapping")
     return True
 
@@ -786,8 +812,9 @@ async def api_delete_mapping(body: DeleteMappingRequest, request: Request):
         raise HTTPException(404, "mapping not found")
     # Removing the mapping for the song on screen has to take effect there too,
     # for the same reason registering one does.
+    generation = ctx.deck_manager.stop_generation
     _, switching = await ctx.deck_manager.reresolve_key(body.key)
-    if not switching:
+    if not switching and generation == ctx.deck_manager.stop_generation:
         await _show_now_if_current(ctx, body.key)
     return {"ok": True}
 

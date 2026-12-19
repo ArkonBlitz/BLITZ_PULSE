@@ -124,8 +124,24 @@ class DeckStateManager:
         # Whether the screen is currently back on the fallback because nothing
         # is playing, and the timer that decides it.
         self._idle_showing = False
+        self._following_partner = False
         self._idle_task: asyncio.Task | None = None
         self._idle_mapping: tuple[str, float] | None = None
+        self.stop_generation = 0
+
+    def stop_output(self) -> None:
+        """Invalidate pending output changes without discarding deck preloads."""
+        self.stop_generation += 1
+        self._pending_master_key = None
+        self._cancel_idle()
+        self._idle_showing = False
+        self._following_partner = False
+        self._idle_mapping = None
+        self._ghost_key = self._ghost_deck = None
+        self._state.current_source = None
+        self._state.normalized_key = None
+        self._state.manual = self._state.manual_output = False
+        self._state.status = "stopped"
 
     def snapshot(self) -> dict:
         return {str(n): deck.snapshot() for n, deck in sorted(self._decks.items())}
@@ -357,6 +373,8 @@ class DeckStateManager:
                 replacement = self._resolver.after_nico_error(
                     track.artist if track else "", track.title if track else "", state.candidates)
             state.current_source = replacement
+            state.normalized_key = None
+            state.manual = state.manual_output = False
             await state.broadcast({"type": "play", "source": _source_payload(replacement),
                                    "crossfade_ms": self._config.video.crossfade_ms})
             changed = True
@@ -376,6 +394,7 @@ class DeckStateManager:
         identity comes from History rather than deck link — nothing here changes
         the picture, and pressing 登録 has to change it.
         """
+        generation = self.stop_generation
         self._identity_prepared.pop(key, None)
         task = self._identity_tasks.get(key)
         if task:
@@ -392,7 +411,7 @@ class DeckStateManager:
             found = True
             deck.generation += 1
             deck.source, deck.candidates, deck.ready = None, [], False
-            if self._master_key == key:
+            if self._master_key == key and generation == self.stop_generation:
                 # A mapping saved during idle may finish before the first PLAY.
                 self._idle_mapping = ((key, time.monotonic()) if registered and self._idle_showing
                                       and deck_num == self._master_deck else None)
@@ -441,11 +460,13 @@ class DeckStateManager:
         there is still music. A pause or a cue jump is far inside the grace
         period, so scratching does not black the screen.
         """
-        if self._config.video.idle_fallback_seconds <= 0:
+        if self._config.video.idle_fallback_seconds <= 0 or self._state.status == "stopped":
             return
         if playing:
             self._cancel_idle()
-            if self._idle_showing:
+            # The bridge deduplicates MASTER by track. If the other deck woke
+            # us from idle, the same MASTER can resume without another change.
+            if self._idle_showing or (self._following_partner and deck_num == self._master_deck):
                 await self._leave_idle(deck_num)
             return
         if any(deck.playing for deck in self._decks.values()):
@@ -469,6 +490,7 @@ class DeckStateManager:
         if any(deck.playing for deck in self._decks.values()) or self._idle_showing:
             return
         self._idle_showing = True
+        self._following_partner = False
         self._pending_master_key = None
         await self._release_ghost("everything stopped")
         log.info("Nothing is playing — returning to the fallback")
@@ -489,11 +511,24 @@ class DeckStateManager:
                     and master.ready and master.source and master.source.kind != "fallback"
                     and deck and deck.ready and deck.source and deck.source.kind == "fallback"):
                 selected, deck = self._master_deck, master
+        # A stopped MASTER may keep its identity while its partner resumes.
+        # Publish the selected deck even if the video is still being resolved.
+        self._following_partner = self._master_deck is not None and selected != self._master_deck
+        if deck and deck.key:
+            self._publish_deck_track(deck)
         if deck is None or not deck.ready or deck.source is None:
             self._pending_master_key = deck.key if deck is not None else None
             return
         log.info("Playing again — restoring Deck%s's video (PLAY Deck%s)", selected, deck_num)
         await self._switch_to(deck.key, deck.source, deck.candidates, None)
+
+    def _publish_deck_track(self, deck: DeckState) -> None:
+        current = getattr(self._state, "current_track", None)
+        if current and (current.artist, current.title) == (deck.artist, deck.title):
+            return
+        track = TrackInfo(artist=deck.artist, title=deck.title, source="direct_memory")
+        self._state.current_track = track
+        self._nowplaying.write(track)
 
     async def show_ready_deck(self, number: int, key: str) -> bool:
         """Explicit output override. Never change the transport or the physical MASTER."""
@@ -504,6 +539,7 @@ class DeckStateManager:
         self._idle_mapping = None
         self._cancel_idle()
         self._idle_showing = False
+        self._following_partner = False
         track = TrackInfo(artist=deck.artist, title=deck.title, source="manual")
         self._state.current_track = track
         self._nowplaying.write(track)
@@ -524,6 +560,9 @@ class DeckStateManager:
         Everything already resolved for a deck moves with it, preloaded video
         included, so the correction costs nothing but the label.
         """
+        self._idle_mapping = None
+        if self._ghost_deck in (first, second):
+            self._ghost_deck = second if self._ghost_deck == first else first
         moving = {first: self._decks.pop(second, None), second: self._decks.pop(first, None)}
         for number, deck in moving.items():
             if deck is not None:
@@ -540,6 +579,7 @@ class DeckStateManager:
     async def on_tempo_master_changed(self, deck_num: int | None) -> None:
         if self._master_deck != deck_num:
             self._idle_mapping = None
+            self._following_partner = False
         self._master_deck = deck_num
         self._state.tempo_master_deck = deck_num
         if deck_num is not None:
@@ -563,14 +603,14 @@ class DeckStateManager:
         key = track_key(artist, title)
         if key == self._master_key:
             return
-        # Remember what is being mixed out, and which deck is still playing it,
-        # before the labels move. That pair is what releases the ghost later.
-        if self._master_key and self._master_deck is not None:
-            self._ghost_key, self._ghost_deck = self._master_key, self._master_deck
         self._master_changed_at = time.monotonic()
+        self._following_partner = False
         self._master_key = key
         if deck_num is not None:
+            generation = self.stop_generation
             await self.on_tempo_master_changed(deck_num)
+            if generation != self.stop_generation:
+                return
         self._pending_master_key = None
         log.info("Master Changed: %s - %s", artist, title)
 
@@ -631,7 +671,26 @@ class DeckStateManager:
                 self._cancel_idle()
             else:
                 await self._follow_silence(self._master_deck or 0, False)
+            # A deferred switch must also carry the matching metadata. Keep
+            # transport MASTER independent and never derive titles from videos.
+            deck = next((d for d in self._decks.values()
+                         if d.key == key and d.source is source), None)
+            if deck and not manual_output:
+                self._publish_deck_track(deck)
+        # The tempo MASTER notification can precede the track change. Bind
+        # the trace to the actual outgoing layer at the time of the switch.
+        old_key = getattr(self._state, "normalized_key", None)
+        self._ghost_key = self._ghost_deck = None
+        if old_key and old_key != key and key != IDLE_KEY:
+            for number, outgoing in self._decks.items():
+                if (outgoing.playing and outgoing.key == old_key
+                        and outgoing.source is self._state.current_source):
+                    self._ghost_key, self._ghost_deck = old_key, number
+                    break
+        self._state.normalized_key = key
         self._state.current_source = source
+        self._state.manual = False
+        self._state.manual_output = manual_output
         self._state.candidates = candidates
         self._state.status = "ready"
         self._state.last_cache_result = self._resolver.last_lookup_source
@@ -639,6 +698,7 @@ class DeckStateManager:
         await self._state.broadcast(
             {
                 "type": "switch",
+                "ghost_key": self._ghost_key,
                 "manual_output": manual_output,
                 "key": key,
                 "source": _source_payload(source),

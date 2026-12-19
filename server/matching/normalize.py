@@ -13,6 +13,13 @@ _EDITION_PATTERN = re.compile(
 _BRACKET_PATTERN = re.compile(r"[\(\)\[\]\{\}]")
 _SYMBOL_PATTERN = re.compile(r"[!！?？~〜・.,、。:：;；\"'\-_/\\]")
 _WHITESPACE_PATTERN = re.compile(r"\s+")
+_OPAQUE_FIELD = re.compile(r"^\$A[0-9]+:", re.IGNORECASE)
+
+
+def opaque_metadata(*fields: str | None) -> bool:
+    """Recognize a non-display field before truncating, indexing or forwarding it."""
+    return any(isinstance(s, str) and _OPAQUE_FIELD.match(s.lstrip("\ufeff \t\r\n"))
+               for s in fields)
 
 
 def normalize(text: str) -> str:

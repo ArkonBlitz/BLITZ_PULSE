@@ -91,11 +91,11 @@ class BridgeConfig:
     # （ロード→MASTER→再生の使い方向け）。falseにすると再生開始まで待つので、
     # 前の曲が鳴っている間に次の映像が出ることはありません。
     switch_on_master_before_play: bool = True
-    # Which transport block is Deck 1 is a labelling heuristic, not something
-    # rekordbox tells us: the pair is numbered by address, lower first. If the
-    # decks come out the wrong way round on your machine, set this to true.
-    # It only swaps the labels — which deck the video follows is unaffected.
+    # Legacy manual pair preference. Initial discovery only knows MASTER.
     swap_decks: bool = False
+    auto_left_deck: int = 0
+    read_master_buttons: bool = False
+    read_apple_titles: bool = False
     # Retained only so older user config files keep loading; the clean-room provider ignores it.
     memory_fallback_enabled: bool = False
     expected_rekordbox_version: str | None = None

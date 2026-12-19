@@ -7,8 +7,10 @@
   const storedDeck1 = localStorage.getItem("blitzpulse.deckSlot1");
   const storedDeck2 = localStorage.getItem("blitzpulse.deckSlot2");
   const deckSlots = { "1": storedDeck1 || "1", "2": storedDeck2 || "2" };
+  if (deckSlots["1"] === deckSlots["2"]) deckSlots["2"] = deckSlots["1"] === "1" ? "2" : "1";
   let deckSlotsAutoSelected = !!(storedDeck1 || storedDeck2);
   let recognitionDialogShown = false;
+  let appliedLeft = 0;
   // When the "finding the decks" banner first appeared, so it can count up.
   let deckSearchStartedAt = null;
 
@@ -29,6 +31,11 @@
   window.callApi = callApi;
 
   window.selectDeckSlot = (slot, internalDeck) => {
+    const partner = String(slot) === "1" ? "2" : "1";
+    if (deckSlots[partner] === String(internalDeck)) {
+      deckSlots[partner] = deckSlots[String(slot)];
+      localStorage.setItem(`blitzpulse.deckSlot${partner}`, deckSlots[partner]);
+    }
     deckSlots[String(slot)] = String(internalDeck);
     deckSlotsAutoSelected = true;
     localStorage.setItem(`blitzpulse.deckSlot${slot}`, String(internalDeck));
@@ -390,6 +397,7 @@
         body: JSON.stringify({key:track.key, collection:fromCollection})
       });
       if (!res.ok) throw new Error((await res.json()).detail);
+      document.getElementById("manual-placement").open = false;
       if (fromCollection) document.getElementById("apple-placement").textContent =
         `Deck ${slot} に「${track.title}」を割り当てました`;
     } catch (error) {
@@ -504,13 +512,23 @@
   };
 
   window.calibrateMasterDeck = async (deck) => {
-    const res = await fetch(`/api/decks/calibrate/${deck}`, { method: "POST" }).catch(() => null);
+    const expected = lastState?.tempo_master_deck;
+    if (!expected) { alert("rekordboxでMASTERを選んでください。"); return; }
+    const current = lastState.decks?.[expected];
+    if (expected !== deck && !confirm(
+      `現在のMASTERは内部Deck ${expected}（${current?.title || "曲名未確定"}）です。\n` +
+      `このMASTERをDeck ${deck}として登録し、映像の割り当てを入れ替えますか？\n` +
+      "別のDeckを登録する場合はキャンセルし、先にrekordboxのMASTERを切り替えてください。"
+    )) return;
+    const res = await fetch(`/api/decks/calibrate/${deck}?expected=${expected}`, { method: "POST" }).catch(() => null);
     if (!res || !res.ok) {
       const detail = res ? await res.json().catch(() => ({})) : {};
       alert(detail.detail || "現在のMASTERを登録できませんでした");
       return;
     }
-    alert(`現在のMASTERをDECK ${deck}として登録しました`);
+    const inverted = !lastState.auto_left_deck && (deckSlots["1"] !== "1" || deckSlots["2"] !== "2" || lastState.flx4_swapped);
+    alert(`現在のMASTERをDECK ${deck}として登録しました。2台構成ならもう片方の登録は不要です。` +
+      (inverted ? "\n管理画面またはFLX4の左右も変更されています。二重に入れ替わっていないか確認してください。" : ""));
   };
 
   window.clearDeckDisplay = async (deckKey) => {
@@ -596,7 +614,9 @@
     if (!res || !res.ok) {
       const detail = res ? (await res.json().catch(() => ({}))).detail : null;
       alert(detail || "Deckへの割り当てに失敗しました");
+      return;
     }
+    document.getElementById("manual-placement").open = false;
   };
 
   window.searchPreparedTrack = () => {
@@ -791,8 +811,39 @@
   function escapeAttr(s) { return escapeHtml(s); }
 
   function render(state) {
+    window.fxAdmin.sync(state.live_fx);
     lastState = state;
-    showRecognitionCompleteOnce(state);
+    syncFaderMonitor();
+    const left = state.auto_left_deck || 1;
+    if (state.auto_left_deck && !appliedLeft) {
+      appliedLeft = left;
+      deckSlots["1"] = String(left);
+      deckSlots["2"] = String(3-left);
+      deckSlotsAutoSelected = true;
+    }
+    if (!state.side_lock) showRecognitionCompleteOnce(state);
+    const sideHint = document.getElementById("side-status");
+    if (state.side_lock) {
+      const method = {screen:"MASTER表示", midi:"FLX4のPLAY", manual:"手動補正"}[state.side_lock];
+      sideHint.textContent = method
+        ? "左右固定済み（" + method + "） · 左＝内部Deck " + left + " / 右＝内部Deck " + (3-left)
+        : "左右判定中 · 縦フェーダー出力は待機中です。左右のMASTER表示を見える状態にするか、停止中の片方だけFLX4のPLAYで再生してください。手動で合わせる場合は左をMASTERにして登録します。";
+    }
+    if (state.side_lock === "conflict") {
+      sideHint.textContent = "MASTER表示とFLX4のPLAYが一致しません。左をMASTERにして手動で登録してください。";
+    } else if (state.side_lock && state.side_lock !== "pending" && !state.deck_link_ready) {
+      sideHint.textContent = "左右の判定済み · もう片方の再生位置を確認中です。";
+    }
+    document.getElementById("deck-bind-left").onclick = () => window.calibrateMasterDeck(left);
+    const currentMaster = state.tempo_master_deck;
+    document.getElementById("calibration-master").textContent = currentMaster
+      ? `現在のMASTER · 内部Deck ${currentMaster} · ${state.decks?.[currentMaster]?.title || "曲名未確定"}`
+      : "MASTERが未確定です。rekordboxで対象のDeckをMASTERにしてください。";
+    document.getElementById("deck-bind-left").textContent = currentMaster
+      ? `今のMASTER（内部${currentMaster}）を左（内部${left}）に登録` : "MASTER判定待ち";
+    document.querySelectorAll("#deck-calibration button, #deck-bind-left").forEach(button => {
+      button.disabled = !currentMaster || state.provider !== "direct_memory" || !state.link_connected;
+    });
     document.getElementById("artist").textContent = state.track ? state.track.artist : "-";
     document.getElementById("title").textContent = state.track ? state.track.title : "-";
 
@@ -820,7 +871,7 @@
       const badge = connection === "DEGRADED" ? "err" : "ok";
       linkEl.innerHTML = `<span class="badge ${badge}">${escapeHtml(connection)}</span>${provider}${age}`;
     } else {
-      linkEl.innerHTML = `<span class="badge err">DISCONNECTED</span> fallback検出で動作中`;
+      linkEl.innerHTML = `<span class="badge err">DISCONNECTED</span> ${state.auto_left_deck ? "再接続待ち · 縦フェーダー出力は待機中" : "fallback検出で動作中"}`;
     }
     document.getElementById("switch-latency").textContent =
       state.last_switch_latency_ms != null ? `${state.last_switch_latency_ms}ms` : "-";
@@ -843,7 +894,7 @@
         const placeable = prepared.claimable === false;
         document.getElementById("prepared-place").hidden = false;
         document.getElementById("prepared-note").textContent = placeable
-          ? "ロードは検出済みですが、どのDeckか判定できませんでした。Deckを選ぶかもう一度ロードしてください。"
+          ? "デッキが不明です。実際に読み込んだ曲だけ手動で補正できます。"
           : "ロードは検出済みです。MASTERになったDeckへ紐づきます。";
       }
     }
@@ -866,6 +917,12 @@
         if (state.provider === "direct_memory") {
           if (title) title.textContent = `Deckを初期認識しています（${detected}/${required}）`;
           if (help) help.textContent = "rekordboxでDeck 1とDeck 2を順番にMASTERへ切り替えてください。認識されないDeckは短くPLAYしてください。";
+          if (detected === 1 && state.auto_left_deck && [1,2].includes(currentMaster)
+              && ["screen","midi","manual"].includes(state.side_lock)) {
+            const missing = currentMaster === state.auto_left_deck ? "右" : "左";
+            if (title) title.textContent = "もう片方のMASTERを確認しています（1/2）";
+            if (help) help.textContent = missing + "をMASTERにして数秒待ってください。曲の再LOADは不要です。";
+          }
         } else {
           if (title) title.textContent = "rekordboxのDeckを確認しています";
           if (help) help.textContent = "最初の探索には30秒ほどかかる場合があります。";
@@ -875,6 +932,14 @@
       }
     }
     renderUnassigned(state);
+    const placement = document.getElementById("manual-placement");
+    const pending = (state.unassigned_tracks || []).length + (preparedPanel?.hidden ? 0 : 1);
+    placement.hidden = pending === 0;
+    const latest = state.unassigned_tracks?.[0]?.key || state.prepared_track?.title || "";
+    if (!pending || placement.dataset.latest !== latest) placement.open = false;
+    placement.dataset.latest = latest;
+    document.getElementById("manual-placement-label").textContent =
+      `手動補正 · 未確定の曲 ${pending}件`;
     const decks = state.decks || {};
     updateDeckSelectors(state);
     for (const n of ["1", "2"]) {
@@ -896,7 +961,9 @@
         trackEl.textContent = d && d.tempo_master ? "- · MASTER（曲名待ち）" : "-";
         videoEl.className = "deck-video";
         videoEl.textContent = d && d.tempo_master
-          ? "MASTERは認識済み・曲名の検出待ち"
+          ? (state.read_apple_titles
+            ? "MASTER認識済み · 曲名が空の場合は起動時にrekordboxの曲名欄を表示してください。読み取れない場合はマッピングから選べます。"
+            : "MASTERは認識済み・曲名の検出待ち")
           : "曲がロードされていません";
       }
       const show = document.getElementById(`deck${n}-show`);
@@ -926,6 +993,8 @@
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     ws.onmessage = (evt) => {
       const msg = JSON.parse(evt.data);
+      if (msg.type === "fx_clock") window.fxAdmin.clock(msg);
+      if (msg.type === "live_fx") window.fxAdmin.sync(msg.live_fx);
       if (msg.type === "state") render(msg);
     };
     ws.onclose = () => setTimeout(connect, 2000);
@@ -939,16 +1008,23 @@
     const order = swapped ? ["2","1"] : ["1","2"];
     document.getElementById("flx4-order").textContent =
       `通常URL · 左＝内部Deck ${order[0]} / 右＝内部Deck ${order[1]}`;
-    const fixed = pair !== "1,2";
+    const fixed = pair !== "1,2" || (lastState?.auto_left_deck === 2 && swapped);
+    if (fixed) {
+      document.getElementById("flx4-order").textContent +=
+        ` ／ 下の固定URL · 左＝内部Deck ${deckSlots["1"]} / 右＝内部Deck ${deckSlots["2"]}`;
+    }
     const next = location.origin + "/output?mix=flx4" + (fixed ? "&decks=" + pair : "");
     if (url.value !== next) url.value = next;
     document.querySelector('label[for="flx4-left"]').textContent = "左 · Deck " + (fixed ? deckSlots["1"] : order[0]);
     document.querySelector('label[for="flx4-right"]').textContent = "右 · Deck " + (fixed ? deckSlots["2"] : order[1]);
   }
 
+  let syncFaderMonitor = () => {};
   function initFaders() {
     document.getElementById("flx4-swap").onclick = async () => {
       if (!lastState) return;
+      if (Object.values(lastState.decks || {}).some(d => d.playing) &&
+          !confirm("再生中です。通常のFLX4出力の左右を今すぐ入れ替えますか？")) return;
       const response = await fetch("/api/flx4/order", {
         method: "POST", headers: {"Content-Type":"application/json"},
         body: JSON.stringify({swapped: !lastState.flx4_swapped})
@@ -968,23 +1044,37 @@
     };
     let disconnect;
     const monitor = document.getElementById("flx4-monitor");
-    monitor.addEventListener("toggle", () => {
-      if (disconnect) disconnect();
-      disconnect = null;
-      if (!monitor.open) return;
+    const panel = document.getElementById("fader-start");
+    syncFaderMonitor = () => {
+      panel.hidden = !lastState?.auto_left_deck;
+      if (panel.hidden && !monitor.open) {
+        disconnect?.();
+        disconnect = null;
+        return;
+      }
+      if (disconnect) return;
       disconnect = watchFaders(msg => {
-        document.getElementById("flx4-status").textContent = msg.status === "busy"
-          ? "MIDI入力を開けません。再接続中です。" : msg.status !== "connected"
-          ? "DDJ-FLX4を接続してください。" : msg.levels.includes(null)
-          ? "左右の縦フェーダーを一度ずつ動かしてください。" : "MIDI入力を受信中";
+        const levels = msg.status === "connected" ? msg.levels : [null, null];
+        const missing = ["左", "右"].filter((_, i) => levels[i] == null);
+        const values = levels.map(v => v == null ? "未受信" : Math.round(v * 100 / 127) + "%");
+        const help = msg.status === "busy" ? "MIDI入力を開けません。再接続中です。"
+          : msg.status !== "connected" ? "縦フェーダーミックスを使う場合はDDJ-FLX4を接続してください。"
+          : missing.length ? "本番前に" + missing.join("") + "の縦フェーダーを少し動かして元に戻してください。"
+          : levels.every(v => v === 0) ? "両方とも0%なので待機中です。映したい曲を再生し、その側の縦フェーダーを上げてください。"
+          : "左右の入力を確認しました。再生中の曲をフェーダーの高さに合わせて表示します。";
+        document.getElementById("fader-progress").textContent =
+          "縦フェーダー確認（" + (2 - missing.length) + "/2） · 左 " + values[0] + " / 右 " + values[1];
+        const hint = document.getElementById("fader-help");
+        if (hint.textContent !== help) hint.textContent = help;
+        document.getElementById("flx4-status").textContent = help;
         ["left", "right"].forEach((side, i) => {
           const id = "flx4-" + side;
-          const value = msg.levels[i];
-          document.getElementById(id).value = value ?? 0;
-          document.getElementById(id + "-val").textContent = value == null ? "—" : Math.round(value * 100 / 127) + "%";
+          document.getElementById(id).value = levels[i] ?? 0;
+          document.getElementById(id + "-val").textContent = values[i];
         });
       });
-    });
+    };
+    monitor.addEventListener("toggle", syncFaderMonitor);
   }
 
   async function init() {

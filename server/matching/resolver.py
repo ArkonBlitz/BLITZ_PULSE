@@ -5,6 +5,7 @@ import random
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
+from urllib.parse import quote
 
 from server.config import AppConfig
 from server.detection.base import TrackInfo
@@ -88,7 +89,7 @@ class Resolver:
 
     def local_source(self, path: Path) -> VideoSource:
         rel = path.relative_to(self._config.resolve_path(self._config.local_video.directory))
-        return VideoSource(kind="local", play_url=f"/media/local/{rel.as_posix()}", label=path.name)
+        return VideoSource(kind="local", play_url=f"/media/local/{quote(rel.as_posix())}", label=path.name)
 
     def _youtube_source(self, video_id: str, label: str, channel_name: str | None = None) -> VideoSource:
         return VideoSource(kind="niconico" if video_id.startswith("nico:") else "youtube", video_id=video_id, label=label, channel_name=channel_name)
@@ -106,7 +107,7 @@ class Resolver:
                     chosen = files[self._fallback_idx % len(files)]
                     self._fallback_idx += 1
                 rel = chosen.relative_to(folder)
-                return VideoSource(kind="fallback", play_url=f"/media/fallback_dir/{rel.as_posix()}", label=chosen.name)
+                return VideoSource(kind="fallback", play_url=f"/media/fallback_dir/{quote(rel.as_posix())}", label=chosen.name)
         return VideoSource(kind="fallback", play_url="/media/fallback.mp4", label="fallback")
 
     def _nico_enabled(self):
@@ -164,7 +165,11 @@ class Resolver:
             log.info("Cache: HIT (%s)", cached["source_type"])
             if cached["source_type"] == "local" and cached["local_path"]:
                 p = Path(cached["local_path"])
-                if p.exists():
+                # Cache rows survive a change of the configured video folder.
+                # Only paths still served by /media/local are eligible.
+                directory = self._config.resolve_path(self._config.local_video.directory)
+                if (p.is_relative_to(directory) and p.is_file()
+                        and p.resolve().is_relative_to(directory.resolve())):
                     self.last_lookup_source = "cache"
                     return self.local_source(p), []
             elif (cached["source_type"] in ("youtube", "niconico") and cached["youtube_video_id"]

@@ -1,0 +1,95 @@
+name: BLITZ PULSE Mac
+on:
+  push:
+    branches: [codex/mac-build-20261220]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Build and verify the native app
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          python -m venv .venv-mac-build
+          source .venv-mac-build/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-build.txt pyrekordbox==0.4.4 sqlcipher3-wheels==0.5.7
+          python -m pip check
+          python scripts/package_mac.py
+      - name: Launch the archived app and check both services
+        run: |
+          (cd dist && shasum -a 256 -c *.sha256)
+          export CHECK_DIR="$(mktemp -d)"
+          ditto -x -k dist/*.zip "$CHECK_DIR"
+          python - <<'PY'
+          import json, os, subprocess, time, urllib.request
+          from pathlib import Path
+
+          base = Path(os.environ['CHECK_DIR'])
+          app, = base.glob('*/BLITZ PULSE.app')
+          subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)
+          data = base / 'profile'
+          data.mkdir()
+          (data / 'config.yaml').write_text(
+              'server: {host: 127.0.0.1, open_browser: false}\n'
+              'bridge: {host: 127.0.0.1, provider: mock}\n'
+              'rekordbox: {detection_method: none}\n')
+          proc = subprocess.Popen([app/'Contents/MacOS/BLITZ_PULSE'], cwd=base,
+                                  env=dict(os.environ, BLITZ_PULSE_DATA_ROOT=str(data)))
+          try:
+              for _ in range(60):
+                  if proc.poll() is not None:
+                      raise RuntimeError('Application exited during startup')
+                  try:
+                      for port, path in [(8765, '/'), (8765, '/admin'), (8765, '/output'),
+                                         (8765, '/api/state'), (8766, '/api/status')]:
+                          with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=2) as r:
+                              body = r.read()
+                              assert r.status == 200 and body
+                              if path == '/':
+                                  assert json.loads(body)['ok']
+                              elif path.startswith('/api/'):
+                                  assert isinstance(json.loads(body), dict)
+                      print('GUI, dashboard, output, state and mock Bridge passed')
+                      break
+                  except OSError:
+                      time.sleep(1)
+              else:
+                  raise TimeoutError('Services did not start')
+          except Exception:
+              log = data/'logs/mac-launcher.log'
+              if log.exists():
+                  print(log.read_text(errors='replace')[-3000:])
+              raise
+          finally:
+              if proc.poll() is None:
+                  proc.terminate()
+                  proc.wait(timeout=15)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BLITZ-PULSE-macOS-${{ matrix.arch }}
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

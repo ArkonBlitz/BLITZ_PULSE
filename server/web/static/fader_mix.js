@@ -1,8 +1,8 @@
 /* The lower video stays opaque. Only the upper video needs an alpha,
    otherwise a 50/50 mix would leak black through both layers. */
-function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots = null }) {
-  let state = null, levels = null, standby = null, manual = false;
-  let lastRight = 0, override = null;
+function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlaying, report, slots = null, selectVisual = source => source }) {
+  let state = null, received = null, standby = null, manual = false;
+  let lastRight = 0, override = null, fadersSeen = false;
   const idleKey = "mix:idle";
   const keyFor = source => "mix:" + sourceId(source);
 
@@ -16,12 +16,12 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
     entry.starting = true;
     try {
       await entry.readyPromise;
-      if (!entry.wanted) return;
+      if (!entry.wanted || entry.failed) return;
       if (entry.player) {
         entry.player.mute();
         entry.player.playVideo();
         await untilPlaying(entry);
-      } else {
+      } else if (entry.kind !== "generated") {
         if (entry.bgEl) entry.bgEl.play().catch(() => {});
         await entry.videoEl.play();
       }
@@ -48,12 +48,25 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
     if (!state || state.status === "stopped") return;
     // Explicit URL pairs stay pinned. The plain FLX4 URL follows the live control.
     const order = slots || (state.flx4_swapped ? ["2","1"] : ["1","2"]);
-    const decks = order.map(n => state.decks?.[n]);
-    const ready = levels && state.link_connected && state.provider === "direct_memory";
+    const decks = order.map(n => {
+      const deck = state.decks?.[n];
+      const source = selectVisual(deck?.preload_source, deck?.playing);
+      return source?.kind === "generated" ? {...deck, ready:true, preload_source:source} : deck;
+    });
+    const pending = ["pending","conflict"].includes(state.side_lock);
+    // A controller sends no initial position for untouched channels.
+    // Once aligned, only give weight to the channels we actually heard.
+    const aligned = ["manual","midi","screen"].includes(state.side_lock);
+    const levels = received && (aligned || received.every(Number.isFinite))
+      ? received.map(v => v ?? 0) : null;
+    const ready = !pending && levels && state.link_connected && state.provider === "direct_memory";
     const playing = decks.map(d => !!(d?.playing && d.ready && d.preload_source));
     const down = levels && levels.every(v => v <= 1);
-    const mix = !override && ready && playing.some(Boolean);
-    const idle = manual || down || (mix && !playing.some((on, i) => on && levels[i] > 1));
+    // Once both channels have sent MIDI, the normal MASTER source may be
+    // a cued song on the closed side. Never fall through to it on a dropout.
+    const mix = !override && (fadersSeen || !!state.side_lock);
+    const idle = manual || down || (mix && (!ready ||
+      !playing.some((on, i) => on && levels[i] > 1)));
     const keep = new Set();
     for (const entry of prepared.values()) entry.wanted = false;
     const get = (source, play, key = keyFor(source)) => {
@@ -66,15 +79,31 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
     const pair = decks.map((d, i) => d?.ready && d.preload_source
       ? get(d.preload_source, playing[i] && !!ready) : null);
     const backup = standby && get(standby, true, idleKey);
-    const baseSource = override || state.source;
+    const baseSource = override || selectVisual(state.source, decks.some(d => d?.playing));
     const base = !mix && baseSource && get(baseSource, true);
     const weights = pair.map((entry, i) =>
-      mix && playing[i] && entry?.running && levels[i] > 1 ? levels[i] : 0);
+      mix && ready && playing[i] && entry?.running && !entry.failed && levels[i] > 1 ? levels[i] : 0);
     const total = weights[0] + weights[1];
+    // The video already carries the transparent light layer. Keep the other
+    // deck's opaque generator ready for when the video fader closes.
+    const video = state.live_fx?.visual_mode === "overlay"
+      ? decks.findIndex((deck, i) => decks[1-i]?.preload_source?.kind === "generated" &&
+          ["local", "youtube", "niconico"].includes(deck?.preload_source?.kind))
+      : -1;
     if (total) lastRight = weights[1] / total;
     const visible = new Set();
-    if (mix && (total || idle)) {
-      if (pair[0]?.running) {
+    if (mix && idle) {
+      // Fade over the actual last picture. Rebuilding from the new order
+      // here can briefly reveal the closed deck during the standby fade.
+      for (const entry of pair) {
+        if (entry?.running && Number(entry.container.style.opacity) > 0) visible.add(entry);
+      }
+    } else if (total && video >= 0) {
+      const active = pair[weights[video] ? video : 1-video];
+      visible.add(active);
+      paint(active, 1, 1, 70);
+    } else if (mix && total) {
+      if (pair[0]?.running && (received[0] !== null || pair[0] === pair[1])) {
         visible.add(pair[0]);
         paint(pair[0], 1, 1, 70);
       }
@@ -88,15 +117,13 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
     }
     if (backup) {
       backup.container.style.background = "#000";
-      const failed = mix
-        ? !total && pair.some((entry, i) => playing[i] && entry?.failed && levels[i] > 1)
-        : base?.failed;
-      paint(backup, 3, idle || failed ? 1 : 0, idle ? 850 : 180);
+      const waiting = mix ? !total : !base?.running || base.failed;
+      paint(backup, 3, idle || waiting ? 1 : 0, down ? 850 : 180);
     }
     for (const [key, entry] of prepared) {
       if (entry === backup || visible.has(entry)) continue;
       // Keep the outgoing picture until a slow embed has a moving frame.
-      if (!visible.size && !idle && entry.container.style.opacity > 0) continue;
+      if (!mix && !visible.size && !idle && entry.container.style.opacity > 0) continue;
       paint(entry, 0, 0, 100);
       if (!keep.has(key)) {
         entry.wanted = false;
@@ -117,17 +144,27 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
       return;
     }
     if (msg.type === "state") state = msg;
+    else if (msg.type === "live_fx" && msg.live_fx && state) {
+      state = {...state, live_fx:msg.live_fx};
+    }
+    else if (msg.type === "link-lost" && state) {
+      state = {...state, link_connected:false};
+      override = null;
+    }
     else if (msg.type === "standby") {
       if (standby && sourceId(standby) !== sourceId(msg.source)) destroyEntry(idleKey);
       standby = msg.source;
     }
     else if (msg.type === "faders") {
-      const next = msg.status === "connected" && msg.levels.every(Number.isFinite) ? msg.levels : null;
-      if (levels && next && next.some((v,i) => v !== levels[i])) override = null;
-      levels = next;
-    } else if (msg.type === "play" && msg.manual) manual = true;
-    else if (msg.type === "switch") {
-      manual = false;
+      const next = msg.status === "connected" && Array.isArray(msg.levels)
+        && msg.levels.length === 2 && msg.levels.some(Number.isFinite)
+        && msg.levels.every(v => v === null || (Number.isFinite(v) && v >= 0 && v <= 127))
+        ? msg.levels : null;
+      if (received && next && next.some((v,i) => v !== received[i])) override = null;
+      if (next?.every(Number.isFinite)) fadersSeen = true;
+      received = next;
+    } else if (msg.type === "play" || msg.type === "switch") {
+      manual = !!msg.manual;
       override = msg.manual_output ? msg.source : null;
     }
     else if (msg.type === "enable") {
@@ -143,7 +180,7 @@ function createFaderMix({ prepared, prepare, destroyEntry, sourceId, untilPlayin
         if (entry.videoEl) entry.videoEl.currentTime = 0;
         if (entry.bgEl) entry.bgEl.currentTime = 0;
       }
-    } else if (msg.type !== "player-error") return;
+    } else if (msg.type !== "player-error" && msg.type !== "live_fx") return;
     render();
   };
 }

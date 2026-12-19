@@ -26,10 +26,10 @@ function createNicoPlayer(mount, id, events) {
     window.removeEventListener("message", receive);
     frame.remove();
   }
-  function fail() {
+  function fail(reason) {
     if (dead) return;
     destroy();
-    events.error();
+    events.error(reason);
   }
   function playVideo() {
     requested = true;
@@ -44,7 +44,7 @@ function createNicoPlayer(mount, id, events) {
     if (dead || e.origin !== origin || e.source !== frame.contentWindow ||
         m?.sourceConnectorType !== 0 || String(m.playerId) !== playerId) return;
     const data = m.data || {};
-    if (m.eventName === "error") return fail();
+    if (m.eventName === "error") return fail("player");
     if (m.eventName === "loadComplete" && !loaded) {
       const info = data.videoInfo;
       if (info?.videoId && info.videoId !== id.slice(5) && info.watchId !== id.slice(5)) return fail();

@@ -9,6 +9,7 @@ from bridge.core.event_bus import EventBus
 from bridge.models import ConnectionState, DeckState, PlayState, Track
 from bridge.normalize import track_key
 from server.logging_setup import get_logger
+from server.matching.normalize import opaque_metadata
 
 log = get_logger("bridge.engine")
 
@@ -116,6 +117,8 @@ class EventEngine:
         # deck appears. Holding the name bridges that gap.
         self._pending_identity: tuple[str, str, float | None, float, float] | None = None
         self._pending_identity_source: str | None = None
+        self._apple_reset_floor = 0.0
+        self._apple_hint: tuple[str, str, float] | None = None
         # FileAccess names a track at LOAD, then rekordbox writes the same track
         # to History after playback starts.  Those are two observations of one
         # load, not two deck assignments.  Remember the load attribution long
@@ -126,6 +129,7 @@ class EventEngine:
         # from the platform and the layout; without it, "not discovered yet" is
         # indistinguishable from "never going to happen" and the page would sit
         # on a progress banner for ever.
+        self.side_lock = None
         self.deck_link_expected = False
         self.connection_state = ConnectionState.DISCONNECTED
         self.provider: str | None = None
@@ -170,6 +174,62 @@ class EventEngine:
     ) -> None:
         self.last_received_timestamp = received_timestamp or time.time()
 
+    async def observe_apple_track(self, artist: str, title: str, *, source: str) -> None:
+        """Preload on detection. Only a matching transport reset can name a deck."""
+        if opaque_metadata(artist, title):
+            return
+        now = time.monotonic()
+        previous, self._apple_hint = self._apple_hint, None
+        key = track_key(artist, title)
+        if not title.strip() or any(d.track and d.track.key == key for d in self.decks.values()):
+            return
+        if (self.is_provider_connected("direct_memory")
+                and source in ("apple_access", "apple_import", "spotify_access", "spotify_import")
+                and not (previous and now - previous[2] <= LOAD_ATTRIBUTION_SECONDS
+                         and track_key(*previous[:2]) != key)):
+            self._apple_hint = (artist, title, now)
+        await self._emit(
+            "apple_track_detected", source_timestamp=None, received_timestamp=time.time(),
+            track=Track(artist=artist, title=title).snapshot(), identity_source=source,
+        )
+        await self._match_apple_reset()
+
+    async def _match_apple_reset(self) -> None:
+        if self._apple_hint is None:
+            return
+        artist, title, observed = self._apple_hint
+        now = time.monotonic()
+        if now - observed > LOAD_ATTRIBUTION_SECONDS or not self.is_provider_connected("direct_memory"):
+            self._apple_hint = None
+            return
+        # A preview, CUE on the on-air deck or an ambiguous pair of resets
+        # must never be enough to change the program video.
+        resets = [n for n, reset in self._deck_reset_at.items()
+                  if now - reset <= LOAD_ATTRIBUTION_SECONDS and n in self._deck_link_seen]
+        if len(resets) > 1:
+            self._apple_hint = None
+            return
+        if not resets or self.tempo_master_deck not in self._deck_link_seen:
+            return
+        deck = resets[0]
+        # Let the rest of this poll and adjacent samples arrive before
+        # matching. Otherwise the first of two resets wins by iteration order.
+        if self._deck_reset_at[deck] < self._apple_reset_floor:
+            return
+        if now - self._deck_reset_at[deck] < 0.12:
+            return
+        state = self.decks[deck]
+        if (deck == self.tempo_master_deck or state.playing or self._deck_moving.get(deck)
+                or self._movement_streak.get(deck, 0) or deck in self._deck_settle_tasks):
+            return
+        if self._pending_identity and now - self._pending_identity[4] <= LOAD_ATTRIBUTION_SECONDS:
+            return
+        self._apple_hint = None
+        self._deck_reset_at.pop(deck, None)
+        await self._assign(deck, artist, title, None, time.time(), "Streaming + reset",
+                           placed_by=SOURCE_LOAD)
+        self._recent_load_identities[track_key(artist, title)] = (deck, now)
+
     async def observe_history_track(
         self,
         artist: str,
@@ -187,7 +247,7 @@ class EventEngine:
         track identity at all, so ranking it higher must not silence the only
         thing that does. The two are complementary, not alternatives.
         """
-        if not title.strip() or not any(
+        if not title.strip() or opaque_metadata(artist, title) or not any(
             (state := self._providers.get(name)) is not None and state.connected
             for name in IDENTITY_PROVIDERS
         ):
@@ -535,6 +595,8 @@ class EventEngine:
         why: str,
         placed_by: str | None = None,
     ) -> None:
+        self._apple_hint = None
+        self._apple_reset_floor = time.monotonic()
         identity_key = track_key(artist, title)
         if why == SOURCE_HISTORY:
             # A late History row can outlive the recent-load confirmation
@@ -659,10 +721,8 @@ class EventEngine:
         """
         if first == second or first not in self.decks or second not in self.decks:
             return
-        for task in self._deck_settle_tasks.values():
-            task.cancel()
-        self._deck_settle_tasks.clear()
-
+        self._apple_hint = None
+        self._apple_reset_floor = time.monotonic()
         swap = {first: second, second: first}
 
         def moved(mapping: dict) -> dict:
@@ -670,6 +730,10 @@ class EventEngine:
 
         self._deck_fields = moved(self._deck_fields)
         self._deck_timing = moved(self._deck_timing)
+        self._deck_settle_tasks = moved(self._deck_settle_tasks)
+        self._deck_track_source = moved(self._deck_track_source)
+        self._deck_link_seen = {swap.get(deck, deck) for deck in self._deck_link_seen}
+        self._deck_unknown = {swap.get(deck, deck) for deck in self._deck_unknown}
         self._last_positions = moved(self._last_positions)
         self._movement_streak = moved(self._movement_streak)
         self._last_progress_at = moved(self._last_progress_at)
@@ -739,10 +803,10 @@ class EventEngine:
             raise ValueError("Deck判定待ちの曲はありません")
         return await self.place_named_track(deck, *waiting)
 
-    async def place_named_track(self, deck: int, artist: str, title: str) -> tuple[str, str]:
+    async def place_named_track(self, deck: int, artist: str, title: str, *, origin: str = "placed by hand") -> tuple[str, str]:
         """Explicit DJ choice, including a streaming track already loaded at startup."""
         artist, title = artist.strip(), title.strip()
-        if deck not in self.decks or not title:
+        if deck not in self.decks or not title or opaque_metadata(artist,title):
             raise ValueError("Deckと曲名を確認してください")
         key = track_key(artist, title)
         if self._prepared_track and track_key(*self._prepared_track) == key:
@@ -756,7 +820,7 @@ class EventEngine:
         self._deck_reset_at.pop(deck, None)
         received = time.time()
         await self._assign(
-            deck, artist, title, None, received, "placed by hand", placed_by=SOURCE_LOAD
+            deck, artist, title, None, received, origin, placed_by=SOURCE_LOAD
         )
         self._recent_load_identities[track_key(artist, title)] = (deck, time.monotonic())
         return artist, title
@@ -778,6 +842,8 @@ class EventEngine:
         if len(candidates) != 1:
             return False
         source = candidates[0]
+        if source in self._deck_link_seen or self.decks[source].playing:
+            return False
         source_state = self.decks[source]
         target_state = self.decks[deck]
         track = source_state.track
@@ -917,18 +983,19 @@ class EventEngine:
         old = self._deck_settle_tasks.pop(deck, None)
         if old:
             old.cancel()
-        self._deck_settle_tasks[deck] = asyncio.create_task(self._settle_deck(deck))
+        self._deck_settle_tasks[deck] = asyncio.create_task(self._settle_deck(state))
 
-    async def _settle_deck(self, deck: int) -> None:
+    async def _settle_deck(self, state: DeckState) -> None:
         try:
             await asyncio.sleep(self._settle_seconds)
-            await self._commit_deck_metadata(deck)
+            # The deck can be relabelled while its metadata is settling.
+            await self._commit_deck_metadata(state.deck)
         except asyncio.CancelledError:
             return
         finally:
             current = asyncio.current_task()
-            if self._deck_settle_tasks.get(deck) is current:
-                self._deck_settle_tasks.pop(deck, None)
+            if self._deck_settle_tasks.get(state.deck) is current:
+                self._deck_settle_tasks.pop(state.deck, None)
 
     async def _commit_deck_metadata(self, deck: int) -> None:
         fields = self._deck_fields[deck]
@@ -1132,6 +1199,8 @@ class EventEngine:
                 position=state.position,
             )
             log.info("[DECK%d] STOP", deck)
+        if self._apple_hint is not None:
+            await self._match_apple_reset()
 
     async def observe_master_metadata(
         self,
@@ -1230,6 +1299,8 @@ class EventEngine:
         received = received_timestamp or time.time()
         self.last_received_timestamp = received
         previous = self.tempo_master_deck
+        self._apple_hint = None
+        self._apple_reset_floor = time.monotonic()
 
         if reset_identity and deck is not None:
             # The provider replaced its transport topology and the same public
@@ -1336,7 +1407,25 @@ class EventEngine:
         received = received_timestamp or time.time()
         before = (self.connection_state, self.provider, self.rekordbox_version)
         if provider == "direct_memory" and not connected:
+            self._apple_hint = None
+            self._deck_reset_at.clear()
             self._deck_link_seen.clear()
+            if self.is_provider_connected(provider):
+                # File access may stay connected. Withdraw transport from both
+                # snapshots and live subscribers, retaining the known titles.
+                self._deck_moving.clear()
+                self._deck_started_at.clear()
+                self.audible_deck = None
+                for deck, state in self.decks.items():
+                    playing = state.playing
+                    self._reset_transport(deck, PlayState.CUED if state.track else PlayState.STOPPED)
+                    state.position = None
+                    if playing:
+                        await self._emit(
+                            "deck_play_stopped", source_timestamp=None, received_timestamp=received,
+                            deck=deck, track=state.track.snapshot() if state.track else None,
+                            position=None,
+                        )
         self._providers[provider] = _ProviderState(connected, degraded, version)
         self._select_provider()
         after = (self.connection_state, self.provider, self.rekordbox_version)
@@ -1401,6 +1490,7 @@ class EventEngine:
             # that from a fault. Carried on every event so the banner clears the
             # moment it is done, without anyone reaching for refresh.
             "deck_link_expected": self.deck_link_expected,
+            "side_lock": self.side_lock,
             "deck_link_ready": self.deck_link_ready,
             "deck_link_detected_count": self.deck_link_detected_count,
             "deck_link_required_count": self.deck_link_required_count,
@@ -1429,6 +1519,7 @@ class EventEngine:
             "tempo_master_deck": self.tempo_master_deck,
             "audible_deck": self.audible_deck,
             "deck_link_expected": self.deck_link_expected,
+            "side_lock": self.side_lock,
             "deck_link_ready": self.deck_link_ready,
             "deck_link_detected_count": self.deck_link_detected_count,
             "deck_link_required_count": self.deck_link_required_count,
@@ -1460,7 +1551,9 @@ class EventEngine:
 
     @property
     def deck_link_detected_count(self) -> int:
-        return min(len(self._deck_link_seen), self.deck_link_required_count)
+        # A third transport cannot stand in for a missing FLX4 channel.
+        seen = self._deck_link_seen if not self.side_lock else self._deck_link_seen & {1, 2}
+        return min(len(seen), self.deck_link_required_count)
 
     @property
     def deck_link_ready(self) -> bool:

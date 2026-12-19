@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -105,34 +106,75 @@ def replace_stale_bridge(host: str, port: int) -> bool:
     return False
 
 
+class BridgeSupervisor:
+    """Restart a missing local Bridge without disturbing an existing listener."""
+
+    def __init__(self, host: str, port: int):
+        self.host, self.port = host, port
+        self.child: subprocess.Popen | None = None
+        self.stopping = threading.Event()
+        self.worker = threading.Thread(target=self._watch, name="bridge-watch", daemon=True)
+        self.started_at = 0.0
+        self.delay = 1.0
+
+    def check(self) -> float:
+        if self.stopping.is_set():
+            return 1.0
+        if self.child is not None:
+            code = self.child.poll()
+            if code is None:
+                return 1.0
+            self.child = None
+            if time.monotonic() - self.started_at >= 60:
+                self.delay = 1.0
+            log.warning("Bridge exited (code %s). Checking again in %gs", code, self.delay)
+            wait = self.delay
+            self.delay = min(30.0, wait * 2)
+            return wait
+        if _port_open(self.host, self.port) or self.stopping.is_set():
+            return 2.0
+        try:
+            self.child = subprocess.Popen(
+                bridge_command(),
+                env={**os.environ, PARENT_PID_VAR: str(os.getpid())},
+            )
+        except OSError as error:
+            log.warning("Cannot start Bridge: %s. Retrying in 10s", error)
+            return 10.0
+        self.started_at = time.monotonic()
+        log.info("Started local Bridge (pid %s)", self.child.pid)
+        return 1.0
+
+    def _watch(self) -> None:
+        while not self.stopping.is_set():
+            wait = self.check()
+            if self.host not in _LOOPBACK or self.stopping.wait(wait):
+                return
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.worker.join()
+        if self.child is not None and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+
+
 def main() -> None:
     config = load_config()
     host, port = config.bridge.host, config.bridge.port
     replace_stale_bridge(host, port)
-    bridge_process: subprocess.Popen | None = None
-    if not _port_open(host, port):
-        # The bridge watches this pid and ends itself when we do, so it cannot
-        # be left holding the port by a closed window or an interrupted batch.
-        bridge_process = subprocess.Popen(
-            bridge_command(),
-            env={**os.environ, PARENT_PID_VAR: str(os.getpid())},
-        )
-        # Do not block startup waiting for rekordbox; only give the HTTP service a
-        # brief chance to bind before BLITZ PULSE's reconnecting client starts.
-        time.sleep(0.35)
+    supervisor = BridgeSupervisor(host, port)
+    supervisor.worker.start()
     try:
         run_server()
     except KeyboardInterrupt:
-        # Ctrl+C is how this is meant to be stopped. Say so, rather than ending
-        # on a traceback that reads like a crash.
         log.info("stopping BLITZ PULSE")
     finally:
-        if bridge_process is not None and bridge_process.poll() is None:
-            bridge_process.terminate()
-            try:
-                bridge_process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                bridge_process.kill()
+        supervisor.close()
 
 
 if __name__ == "__main__":
